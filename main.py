@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.routers import upload, analyze, questions, suggestions, resume
+from app.routers import upload, analyze, questions, suggestions, resume, payment
 
 app = FastAPI(
     title="RezJd API",
@@ -23,6 +23,7 @@ app.include_router(analyze.router)
 app.include_router(questions.router)
 app.include_router(suggestions.router)
 app.include_router(resume.router)
+app.include_router(payment.router)
 
 
 @app.get("/")

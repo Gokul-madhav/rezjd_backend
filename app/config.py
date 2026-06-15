@@ -28,3 +28,9 @@ MODEL_LATEX = os.getenv("MODEL_LATEX", "gpt-4o")
 
 # Agent 6: Repairs LaTeX compile errors (called up to MAX_RETRIES times)
 MODEL_LATEX_REPAIR = os.getenv("MODEL_LATEX_REPAIR", "gpt-4o")
+
+# ---------------------------------------------------------------------------
+# Razorpay payment gateway
+# ---------------------------------------------------------------------------
+RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
+RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
