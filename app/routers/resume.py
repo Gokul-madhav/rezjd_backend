@@ -31,7 +31,6 @@ async def generate_resume(payload: GenerateResumeRequest):
             payload.resume_text,
             payload.accepted_suggestions,
             payload.template_id,
-            payload.preferred_pages,
         )
         scores_task = asyncio.to_thread(
             calculate_updated_scores,

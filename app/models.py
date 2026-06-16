@@ -53,8 +53,7 @@ class GenerateResumeRequest(BaseModel):
     resume_text: str
     jd_text: str
     accepted_suggestions: List[Suggestion]
-    template_id: str      # "professional" | "executive" | etc.
-    preferred_pages: str = "auto"  # "1", "2", or "auto" (uses template default)
+    template_id: str      # "modern" | "classic" | "minimal"
 
 
 class GenerateResumeResponse(BaseModel):
