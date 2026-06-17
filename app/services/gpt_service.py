@@ -263,6 +263,7 @@ def generate_latex_resume(
     resume_text: str,
     accepted_suggestions: List[Suggestion],
     template_id: str,
+    target_pages: int = None,
 ) -> str:
     accepted_text = "\n".join(
         f"[{s.section}] {s.suggestion}" for s in accepted_suggestions
@@ -273,11 +274,16 @@ def generate_latex_resume(
     instructions = tmpl["instructions"]
     pages        = tmpl["pages"]
 
-    page_note = {
-        "1":   "Keep the resume to EXACTLY 1 page. Condense bullets if needed.",
-        "2":   "Expand to fill 2 pages. Add detail to experience and projects.",
-        "1-2": "Use as many pages as the content requires (1 or 2).",
-    }.get(pages, "")
+    if target_pages == 1:
+        page_note = "Keep the resume to EXACTLY 1 page. Condense bullets if needed."
+    elif target_pages == 2:
+        page_note = "Expand to fill 2 pages. Add detail to experience and projects."
+    else:
+        page_note = {
+            "1":   "Keep the resume to EXACTLY 1 page. Condense bullets if needed.",
+            "2":   "Expand to fill 2 pages. Add detail to experience and projects.",
+            "1-2": "Use as many pages as the content requires (1 or 2).",
+        }.get(pages, "")
 
     system = (
         "You are an expert LaTeX resume writer. "

@@ -54,6 +54,8 @@ class GenerateResumeRequest(BaseModel):
     jd_text: str
     accepted_suggestions: List[Suggestion]
     template_id: str      # "modern" | "classic" | "minimal"
+    target_pages: Optional[int] = None
+
 
 
 class GenerateResumeResponse(BaseModel):
