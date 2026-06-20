@@ -9,10 +9,23 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Allow requests from the Vite dev server
+import os
+
+# Parse origins from environment or use defaults
+origins = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "https://rezjd.in",
+    "https://www.rezjd.in"
+]
+
+env_origins = os.getenv("ALLOWED_ORIGINS")
+if env_origins:
+    origins.extend([origin.strip() for origin in env_origins.split(",")])
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
