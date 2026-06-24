@@ -5,6 +5,8 @@ import json
 import uuid
 from typing import List
 
+from fastapi import HTTPException
+
 from openai import OpenAI
 
 from app.config import (
@@ -42,67 +44,183 @@ def _chat(system: str, user: str, model: str, temperature: float = 0.3) -> str:
 # ---------------------------------------------------------------------------
 # 1. Analyse resume vs JD
 # ---------------------------------------------------------------------------
+def _validate_resume_and_jd(resume_text: str, jd_text: str) -> None:
+    """
+    Phase 1: Lightweight pre-check that both inputs are actually a resume
+    and a job description. Raises HTTPException(422) with a clear message
+    if either input fails validation.
+    """
+    system = (
+        "You are a document classifier. "
+        "Respond ONLY with valid JSON — no extra text, no markdown fences."
+    )
+    user = f"""
+Classify each of the two documents below.
+
+DOCUMENT A:
+{resume_text[:3000]}
+
+DOCUMENT B:
+{jd_text[:3000]}
+
+For each document decide:
+- is_resume: true if Document A looks like a professional resume / CV
+  (contains personal details, work experience, education, skills section, etc.)
+- is_jd: true if Document B looks like a job description / job posting
+  (contains role title, responsibilities, qualifications, requirements, etc.)
+- resume_confidence: integer 0-100 — how confident you are Document A is a resume
+- jd_confidence: integer 0-100 — how confident you are Document B is a job description
+- resume_reason: one-sentence reason for your classification of Document A
+- jd_reason: one-sentence reason for your classification of Document B
+
+Return JSON:
+{{
+  "is_resume": <bool>,
+  "is_jd": <bool>,
+  "resume_confidence": <int 0-100>,
+  "jd_confidence": <int 0-100>,
+  "resume_reason": "<string>",
+  "jd_reason": "<string>"
+}}
+"""
+    raw = _chat(system, user, model=MODEL_ANALYZE, temperature=0.0)
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    try:
+        result = json.loads(raw.strip())
+    except json.JSONDecodeError:
+        # If we can't even parse the validation response, pass through
+        # (don't block the user on a classifier failure)
+        return
+
+    errors = []
+    if not result.get("is_resume") or result.get("resume_confidence", 100) < 40:
+        errors.append(
+            f"The uploaded resume does not appear to be a valid resume/CV. "
+            f"Reason: {result.get('resume_reason', 'Unknown')}. "
+            f"Please upload a proper resume document."
+        )
+    if not result.get("is_jd") or result.get("jd_confidence", 100) < 40:
+        errors.append(
+            f"The job description provided does not appear to be a valid job posting. "
+            f"Reason: {result.get('jd_reason', 'Unknown')}. "
+            f"Please paste a real job description."
+        )
+    if errors:
+        raise HTTPException(status_code=422, detail=" | ".join(errors))
+
+
 def analyze_resume_jd(
     resume_text: str,
     jd_text: str,
     is_rezjd_generated: bool = False,
 ) -> AnalyzeResponse:
+    # ------------------------------------------------------------------
+    # Phase 1 — Validate inputs before spending tokens on scoring
+    # ------------------------------------------------------------------
+    _validate_resume_and_jd(resume_text, jd_text)
+
+    # ------------------------------------------------------------------
+    # Phase 2 — Score with a structured chain-of-thought rubric
+    # ------------------------------------------------------------------
     system = (
-        "You are a strict, honest ATS (Applicant Tracking System) evaluator and resume coach. "
-        "You score resumes realistically — never inflate scores to make users feel good. "
+        "You are a strict, senior ATS evaluator and resume coach with 15 years of experience. "
+        "You score resumes with ruthless honesty — you never inflate scores. "
+        "You always reason step-by-step through a scoring rubric before giving final numbers. "
         "Respond ONLY with valid JSON matching the schema provided."
     )
 
     if is_rezjd_generated:
-        scoring_context = """
-IMPORTANT — REZJD-OPTIMISED RESUME:
-This resume was already professionally tailored and ATS-optimised by the RezJd platform.
-Score it accordingly: it should receive genuinely high scores (typically 75-95) if it is
-well-structured, keyword-rich, and closely matches the JD. Do NOT discount scores artificially.
-Still identify any remaining gaps or areas that could be improved further.
-"""
+        score_guidance = """
+SCORING CONTEXT — REZJD-OPTIMISED RESUME:
+This resume was already professionally tailored by the RezJd platform.
+If it is well-structured, keyword-rich, and closely matches the JD it should score 75-95.
+Do NOT discount scores artificially. Still surface any remaining gaps."""
+        ats_anchor      = "Expected range for a RezJd-optimised resume: 70-95."
+        match_anchor    = "Expected range for a RezJd-tailored resume: 70-95."
     else:
-        scoring_context = """
-IMPORTANT — HONEST SCORING RULES:
-Score this resume strictly and honestly, as a real ATS system would.
-- Most unoptimised resumes score between 20-55 on ats_score.
-- Most candidates score between 25-60 on match_score against a specific JD.
-- Only give high scores (70+) if the resume genuinely has strong keyword coverage,
-  proper formatting, measurable achievements, and closely matches the JD.
-- Do NOT inflate scores. Users rely on accurate scores to understand where they really stand.
-"""
+        score_guidance = """
+SCORING CONTEXT — UNOPTIMISED RESUME:
+Score strictly and honestly, exactly as a real enterprise ATS would.
+Most unoptimised resumes score 20-55 on ats_score.
+Most candidates score 25-60 on match_score against a specific JD.
+Only award 70+ if there is genuinely strong evidence — not as encouragement."""
+        ats_anchor      = "Typical unoptimised range: 20-55. Only go above 60 with strong evidence."
+        match_anchor    = "Typical unoptimised range: 25-60. Only go above 65 with strong evidence."
 
     user = f"""
-Compare the following resume and job description.
+You will score the resume below against the job description using a strict rubric.
+Follow EVERY step in order before writing the final JSON.
 
-RESUME:
+=== RESUME ===
 {resume_text}
 
-JOB DESCRIPTION:
+=== JOB DESCRIPTION ===
 {jd_text}
 
-{scoring_context}
+{score_guidance}
 
-Return JSON with this exact schema:
+---
+STEP 1 — ATS FORMAT AUDIT (think silently, then record sub-scores):
+  A) Section headings clearly labelled (Summary/Objective, Experience, Education, Skills)? [0-15]
+  B) No tables, text boxes, columns, or graphics that break ATS parsers? [0-10]
+  C) Consistent date formatting and bullet structure? [0-10]
+  D) Quantified achievements with metrics (%, $, numbers)? [0-20]
+  E) Relevant keywords present (extracted from JD)? [0-25]
+  F) No spelling / grammar errors? [0-10]
+  G) Contact info present (email, phone, LinkedIn/GitHub)? [0-10]
+  ats_score = sum of A-G  ({ats_anchor})
+
+STEP 2 — JD MATCH AUDIT (think silently, then record sub-scores):
+  A) Required hard skills coverage (tools, languages, platforms listed in JD)? [0-30]
+  B) Required soft skills / domain knowledge coverage? [0-15]
+  C) Years-of-experience alignment with JD requirements? [0-20]
+  D) Seniority level alignment (junior/mid/senior match)? [0-15]
+  E) Industry / domain knowledge match? [0-10]
+  F) Certifications or education requirements met? [0-10]
+  match_score = sum of A-F  ({match_anchor})
+
+STEP 3 — EXHAUSTIVE GAP IDENTIFICATION:
+Systematically go through EVERY requirement stated in the JD, category by category.
+For EACH requirement below, decide: is it clearly present AND adequately demonstrated in the resume?
+If NO (absent, vague, or undersold) → add it to the gaps list.
+Do NOT skip any requirement. Do NOT group multiple gaps into one string.
+
+Categories to sweep in order:
+  3a) Hard technical skills (languages, frameworks, libraries, tools, platforms)
+  3b) Cloud / infrastructure / DevOps tools
+  3c) Databases and data technologies
+  3d) Methodologies (Agile, Scrum, TDD, CI/CD, etc.)
+  3e) Domain knowledge (industry-specific knowledge the JD requires)
+  3f) Soft skills explicitly named in the JD (e.g. "strong communication", "cross-functional collaboration")
+  3g) Certifications, licences, or compliance requirements
+  3h) Education level or field of study
+  3i) Years of experience requirements (overall and per-technology)
+  3j) Specific responsibilities or deliverables the JD expects but the resume doesn't show
+  3k) Any other explicit requirement not captured above
+
+Rules:
+- Be specific: "No mention of Kubernetes pod autoscaling" not "missing Kubernetes"
+- Only list genuine gaps — do NOT invent gaps for things the resume DOES cover
+- There is NO upper limit on the number of gaps; list every single unmet requirement
+- Minimum: at least 1 gap (even an optimised resume will have something)
+
+STEP 4 — SUMMARIES:
+Write a 2-3 sentence resume_summary and a 2-3 sentence jd_summary.
+
+STEP 5 — OUTPUT:
+Return ONLY this JSON (no other text, no markdown fences):
 {{
   "ats_score": <integer 0-100>,
   "match_score": <integer 0-100>,
-  "gaps": [<list of 3-10 specific skill/experience gaps as strings>],
-  "resume_summary": "<2-3 sentence summary of the resume>",
-  "jd_summary": "<2-3 sentence summary of the job requirements>"
+  "gaps": [<ALL unmet requirement strings — no upper limit>],
+  "resume_summary": "<2-3 sentences>",
+  "jd_summary": "<2-3 sentences>"
 }}
-
-Scoring definitions:
-- ats_score: how well the resume is formatted and keyword-optimised for ATS parsing
-  (considers: clear section headings, relevant keywords, no tables/columns that break parsers,
-  measurable achievements, no typos)
-- match_score: how well the candidate's actual skills and experience match the JD requirements
-  (considers: required skills coverage, years of experience, seniority level alignment,
-  domain knowledge match)
-- gaps: concrete missing skills, experiences, certifications, or keywords found in JD but absent
-  or weak in the resume (be specific, e.g. "No mention of CI/CD pipelines" not "missing DevOps")
 """
-    raw = _chat(system, user, model=MODEL_ANALYZE)
+    raw = _chat(system, user, model=MODEL_ANALYZE, temperature=0.1)
     # Strip markdown code fences if present
     if raw.startswith("```"):
         raw = raw.split("```")[1]
@@ -123,36 +241,80 @@ def generate_questions(
         "to fill gaps between a candidate's resume and a job description. "
         "Respond ONLY with valid JSON."
     )
-    gaps_formatted = "\n".join(f"- {g}" for g in gaps)
-    user = f"""
-Based on these identified gaps between the resume and job description, generate
-between 3 and 10 targeted questions to gather information needed to strengthen
-the resume. Questions should be specific, actionable, and help surface
-achievements, metrics, or skills the candidate may have omitted.
 
-IDENTIFIED GAPS:
+    MAX_QUESTIONS = 11
+    gaps_formatted = "\n".join(f"[{i+1}] {g}" for i, g in enumerate(gaps))
+    total_gaps = len(gaps)
+
+    if total_gaps <= MAX_QUESTIONS:
+        grouping_instruction = (
+            f"There are {total_gaps} gaps. Generate one focused question per gap "
+            f"(minimum 3, maximum {MAX_QUESTIONS})."
+        )
+    else:
+        grouping_instruction = f"""There are {total_gaps} gaps but you MUST produce at most {MAX_QUESTIONS} questions.
+Consolidate related gaps into single questions so EVERY gap is still addressed.
+Grouping strategy (merge gaps in the same category):
+  - Same tool/technology family (e.g. AWS + GCP + Azure → one cloud question)
+  - Same skill category (e.g. all CI/CD gaps → one question)
+  - All soft skills → one question
+  - All certification / education gaps → one question
+  - Similar job responsibilities → one question
+Each merged question must naturally address ALL gaps it covers without mentioning gap numbers.
+IMPORTANT: Every gap [1]–[{total_gaps}] must be covered by at least one question."""
+
+    user = f"""
+Generate interview questions to help fill the gaps between this candidate's resume and the job description.
+The answers will be used to strengthen the resume, so questions must surface concrete achievements,
+metrics, specific tools used, and responsibilities the candidate may have omitted.
+
+IDENTIFIED GAPS (numbered):
 {gaps_formatted}
 
 RESUME CONTEXT:
-{resume_text[:1500]}
+{resume_text[:2000]}
 
 JD CONTEXT:
-{jd_text[:1500]}
+{jd_text[:2000]}
+
+{grouping_instruction}
+
+Question writing rules:
+- Be specific and actionable — no vague "tell me about yourself" style
+- When covering multiple gaps, weave them into one coherent natural-sounding question
+- Questions must be answerable in 2-5 sentences by the candidate
+- Do NOT reference gap numbers in the question text itself
 
 Return JSON:
 {{
-  "questions": ["<question 1>", "<question 2>", ...]
+  "questions": [
+    {{
+      "question": "<the question text>",
+      "gap_indices": [<list of 1-based gap numbers this question covers>]
+    }}
+  ]
 }}
-
-Generate exactly as many questions as needed (3 minimum, 10 maximum).
 """
-    raw = _chat(system, user, model=MODEL_QUESTIONS, temperature=0.5)
+    raw = _chat(system, user, model=MODEL_QUESTIONS, temperature=0.4)
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"):
             raw = raw[4:]
     data = json.loads(raw.strip())
-    return QuestionsResponse(**data)
+
+    # Normalise: support both new object format and any plain-string fallback
+    raw_questions = data.get("questions", [])
+    question_strings: List[str] = []
+    for q in raw_questions:
+        if isinstance(q, dict):
+            question_strings.append(q.get("question", ""))
+        else:
+            question_strings.append(str(q))
+
+    # Hard-cap as a safety net
+    question_strings = [q for q in question_strings if q][:MAX_QUESTIONS]
+
+    return QuestionsResponse(questions=question_strings)
 
 
 # ---------------------------------------------------------------------------
@@ -162,54 +324,124 @@ def generate_suggestions(
     resume_text: str, jd_text: str, qa_pairs: List[QAPair]
 ) -> SuggestionsResponse:
     system = (
-        "You are an expert resume writer. Based on answers provided by the "
-        "candidate, generate specific, actionable resume improvement suggestions. "
+        "You are a senior resume writer, ATS specialist, and career strategist. "
+        "You transform raw interview answers into precise, paste-ready resume improvements "
+        "that maximise both ATS keyword scores and human recruiter impact. "
+        "Every single suggestion must be grounded in what the candidate actually said. "
         "Respond ONLY with valid JSON."
     )
-    qa_formatted = "\n".join(
-        f"Q: {qa.question}\nA: {qa.answer}" for qa in qa_pairs
-    )
-    user = f"""
-Using the candidate's answers below, generate targeted resume improvement suggestions.
 
-RESUME:
+    # Number each Q&A so the model can cross-reference
+    qa_formatted = "\n\n".join(
+        f"[Q{i+1}] {qa.question}\n[A{i+1}] {qa.answer.strip() or '(No answer provided)'}"
+        for i, qa in enumerate(qa_pairs)
+    )
+
+    # Filter to only pairs where the candidate gave a substantive answer
+    answered_count = sum(
+        1 for qa in qa_pairs
+        if qa.answer and len(qa.answer.strip()) > 15
+    )
+
+    user = f"""
+You are given a candidate's resume, a target job description, and their answers to gap-filling questions.
+
+Your goal: generate the MAXIMUM number of specific, useful resume changes that will:
+  (a) increase the ATS keyword score — by adding missing JD keywords naturally
+  (b) increase the match score — by surfacing real skills/achievements the candidate revealed in their answers
+  (c) make the resume more compelling to a human recruiter
+
+=== RESUME ===
 {resume_text}
 
-JOB DESCRIPTION:
-{jd_text[:1500]}
+=== JOB DESCRIPTION ===
+{jd_text}
 
-CANDIDATE Q&A:
+=== CANDIDATE Q&A ({answered_count} answered) ===
 {qa_formatted}
 
-Return JSON:
+---
+PHASE 1 — EXTRACT what the candidate revealed:
+Before generating suggestions, mentally list every useful fact, metric, tool, achievement,
+or responsibility the candidate mentioned in their answers. This is your source of truth.
+
+PHASE 2 — GENERATE SUGGESTIONS following these rules:
+
+RULE 1 — GROUNDING (NON-NEGOTIABLE)
+Every suggestion must trace back to something the candidate actually said.
+Do NOT invent numbers, tools, or experiences not in the answers.
+If the candidate gave no useful answer to a question, skip that gap.
+
+RULE 2 — COVERAGE
+Generate at least one suggestion for EVERY Q&A where the candidate gave a real answer (not blank / "N/A" / "I don't have that").
+Aim to generate suggestions that collectively cover as many JD requirements as possible.
+
+RULE 3 — PASTE-READY TEXT
+Write suggestion text exactly as it should appear in the resume:
+  - Experience bullets: strong action verb + what they did + tool/tech used + measurable outcome
+    Example: "Architected a microservices migration from monolith to Kubernetes, reducing deployment time by 60%"
+  - Skills section: exact text to add (e.g. "Docker, Kubernetes, Helm, ArgoCD")
+  - Summary: complete rewritten sentence(s) incorporating JD keywords
+  - Certifications: exact line to add
+Do NOT write meta-instructions like "add a bullet about..." — write the actual text.
+
+RULE 4 — JD KEYWORD INJECTION
+Every suggestion should naturally embed at least one keyword or phrase from the JD.
+This directly raises the ATS keyword score.
+
+RULE 5 — QUANTIFY EVERYTHING
+Whenever the candidate mentioned any number, percentage, time saving, team size, or scale — include it.
+If they said "improved performance" and also said "by about 30%" — write "improved performance by ~30%".
+
+RULE 6 — ONE CHANGE PER SUGGESTION
+Split changes by section. A new bullet under Experience and an update to Skills = two separate suggestions.
+
+RULE 7 — ORIGINAL TEXT
+  - "original": copy the EXACT existing text from the resume that this suggestion replaces (verbatim)
+  - "original": null when adding entirely new content
+
+RULE 8 — IMPACT RATING (be honest)
+  - "high"   = directly addresses a required/preferred skill explicitly listed in the JD
+  - "medium" = adds useful context, secondary keywords, or soft-skill evidence
+  - "low"    = formatting, clarity, or minor polish
+
+RULE 9 — REASON
+1-2 sentences: WHY this specific change improves this specific resume for THIS specific job.
+Name the JD requirement it addresses.
+
+Return ONLY this JSON (no markdown fences, no extra text):
 {{
   "suggestions": [
     {{
-      "id": "<unique id>",
-      "section": "<resume section e.g. Summary, Skills, Experience, Projects>",
-      "original": "<existing text to replace, or null if adding new content>",
-      "suggestion": "<exact new text to add or replace>",
-      "reason": "<1-2 sentence explanation of why this improves the resume>"
+      "id": "<uuid-style unique id>",
+      "section": "<Summary | Skills | Experience | Projects | Education | Certifications>",
+      "original": "<verbatim existing text to replace, or null>",
+      "suggestion": "<exact paste-ready replacement or new text>",
+      "reason": "<1-2 sentences tied to a specific JD requirement>",
+      "impact": "<high | medium | low>"
     }}
   ]
 }}
-
-Rules:
-- Each suggestion must directly improve job match score
-- Include quantified achievements where the candidate provided metrics
-- Use keywords from the JD naturally
-- Be specific and concrete — no vague advice
 """
-    raw = _chat(system, user, model=MODEL_SUGGESTIONS, temperature=0.4)
+    raw = _chat(system, user, model=MODEL_SUGGESTIONS, temperature=0.3)
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"):
             raw = raw[4:]
     data = json.loads(raw.strip())
-    # Ensure all suggestions have a unique id
+
+    # Guarantee every suggestion has a unique id and a valid impact value
+    valid_impacts = {"high", "medium", "low"}
     for s in data["suggestions"]:
         if not s.get("id"):
             s["id"] = str(uuid.uuid4())
+        if s.get("impact") not in valid_impacts:
+            s["impact"] = "medium"
+
+    # Sort: high impact first, then medium, then low
+    impact_order = {"high": 0, "medium": 1, "low": 2}
+    data["suggestions"].sort(key=lambda s: impact_order.get(s.get("impact", "medium"), 1))
+
     return SuggestionsResponse(**data)
 
 
@@ -220,38 +452,89 @@ def calculate_updated_scores(
     resume_text: str, jd_text: str, accepted_suggestions: List[Suggestion]
 ) -> dict:
     system = (
-        "You are an expert ATS and resume evaluator. "
+        "You are a strict, senior ATS evaluator and resume coach. "
+        "You re-score resumes after improvements are applied, using the same rubric "
+        "you use for initial evaluations. Scores must be honest and consistent. "
         "Respond ONLY with valid JSON."
     )
-    accepted_text = "\n".join(
-        f"[{s.section}] {s.suggestion}" for s in accepted_suggestions
+
+    # Format accepted suggestions grouped by section with impact labels
+    high   = [s for s in accepted_suggestions if getattr(s, 'impact', 'medium') == 'high']
+    medium = [s for s in accepted_suggestions if getattr(s, 'impact', 'medium') == 'medium']
+    low    = [s for s in accepted_suggestions if getattr(s, 'impact', 'medium') == 'low']
+
+    def fmt(lst):
+        return "\n".join(f"  [{s.section}] {s.suggestion}" for s in lst) or "  (none)"
+
+    accepted_block = (
+        f"HIGH IMPACT CHANGES:\n{fmt(high)}\n\n"
+        f"MEDIUM IMPACT CHANGES:\n{fmt(medium)}\n\n"
+        f"LOW IMPACT CHANGES:\n{fmt(low)}"
     )
+
     user = f"""
-The candidate has accepted the following resume improvements:
+The candidate has accepted the following resume improvements.
+Your task: re-score the resume AS IF these improvements have already been applied.
 
-ACCEPTED IMPROVEMENTS:
-{accepted_text}
-
-ORIGINAL RESUME:
+=== ORIGINAL RESUME ===
 {resume_text}
 
-JOB DESCRIPTION:
+=== JOB DESCRIPTION ===
 {jd_text}
 
-Estimate the NEW ats_score and match_score after applying these improvements.
+=== ACCEPTED IMPROVEMENTS ===
+{accepted_block}
 
-Return JSON:
+---
+STEP 1 — MENTALLY APPLY CHANGES:
+Read every accepted improvement above. Imagine the resume with all these changes incorporated.
+This "improved resume" is what you are scoring — not the original.
+
+STEP 2 — RE-SCORE ATS (score the IMPROVED resume):
+  A) Section headings clearly labelled? [0-15]
+  B) No tables/columns/graphics that break ATS parsers? [0-10]
+  C) Consistent date formatting and bullet structure? [0-10]
+  D) Quantified achievements with metrics? [0-20]
+  E) Relevant JD keywords now present in improved resume? [0-25]
+  F) No spelling/grammar errors? [0-10]
+  G) Contact info present? [0-10]
+  updated_ats_score = sum of A-G
+
+STEP 3 — RE-SCORE MATCH (score the IMPROVED resume vs JD):
+  A) Required hard skills coverage after improvements? [0-30]
+  B) Required soft skills / domain knowledge coverage? [0-15]
+  C) Years-of-experience alignment? [0-20]
+  D) Seniority level alignment? [0-15]
+  E) Industry / domain knowledge match? [0-10]
+  F) Certifications or education requirements met? [0-10]
+  updated_match_score = sum of A-F
+
+STEP 4 — SANITY CHECK:
+- updated_ats_score must be >= the original (improvements can't hurt ATS formatting)
+- updated_match_score must be >= the original (accepted improvements add missing keywords/skills)
+- High-impact changes accepted: expect a meaningful score increase (5-20 points per high change)
+- Low-impact only: expect a small increase (1-5 points total)
+- Do NOT give the same score as the original unless literally nothing changed
+- Do NOT inflate beyond what the evidence supports
+
+Return ONLY this JSON (no markdown, no extra text):
 {{
   "updated_ats_score": <integer 0-100>,
   "updated_match_score": <integer 0-100>
 }}
 """
-    raw = _chat(system, user, model=MODEL_SCORES)
+    raw = _chat(system, user, model=MODEL_SCORES, temperature=0.1)
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"):
             raw = raw[4:]
-    return json.loads(raw.strip())
+    result = json.loads(raw.strip())
+
+    # Python-level clamp: scores must stay in [0, 100]
+    result["updated_ats_score"]   = max(0, min(100, int(result["updated_ats_score"])))
+    result["updated_match_score"] = max(0, min(100, int(result["updated_match_score"])))
+
+    return result
 
 
 # ---------------------------------------------------------------------------
