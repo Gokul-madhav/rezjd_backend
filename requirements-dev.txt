@@ -1,0 +1,8 @@
+# Development / CI dependencies. Install alongside requirements.txt:
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
+-r requirements.txt
+
+pytest>=8.0.0
+pytest-asyncio>=1.0.0
+# Dependency vulnerability scan (see docs/PHASE0_TEST_REPORT.md)
+pip-audit>=2.7.0

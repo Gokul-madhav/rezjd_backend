@@ -1,0 +1,126 @@
+"""Firebase ID-token authentication and administrator authorization.
+
+Identity is always derived from a Firebase-verified token.  UIDs supplied in a
+request body or URL are never treated as proof of ownership.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from app import config
+from app.services.firebase import FirebaseUnavailable, get_app
+
+logger = logging.getLogger(__name__)
+
+_bearer = HTTPBearer(auto_error=False)
+
+
+@dataclass(frozen=True)
+class AuthUser:
+    uid: str
+    email: Optional[str] = None
+    email_verified: bool = False
+    admin: bool = False
+    claims: dict[str, Any] = field(default_factory=dict)
+
+
+def _is_admin(uid: str, email: Optional[str], claims: dict[str, Any]) -> bool:
+    if uid in config.ADMIN_UIDS:
+        return True
+    # An email allowlist entry is only trusted when Firebase reports the
+    # address as verified.  Without this check, anyone could sign up with an
+    # allowlisted address they do not own and inherit admin access.
+    if (
+        email
+        and claims.get("email_verified") is True
+        and email.lower() in config.ADMIN_EMAILS
+    ):
+        return True
+    # Custom claims can only be set with the Admin SDK, so this is a trusted
+    # server-side role source too.
+    return claims.get("admin") is True
+
+
+def _unauthorized(detail: str = "Authentication required.") -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def verify_firebase_token(token: str) -> dict[str, Any]:
+    """Verify a Firebase ID token with the official Admin SDK.
+
+    The SDK validates signature, expiration, issuer and audience against the
+    configured project.  All failures are surfaced as a generic 401.
+    """
+    if not token or len(token) > 8192:
+        raise _unauthorized("Invalid authentication token.")
+
+    try:
+        app = get_app()
+    except FirebaseUnavailable as exc:
+        logger.error("Token verification unavailable: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is temporarily unavailable.",
+        ) from exc
+
+    try:
+        from firebase_admin import auth as firebase_auth
+        return firebase_auth.verify_id_token(token, app=app, check_revoked=False)
+    except Exception as exc:
+        # Do not log the token or full exception payload.
+        logger.info("Rejected Firebase ID token (%s)", type(exc).__name__)
+        raise _unauthorized("Invalid or expired authentication token.") from exc
+
+
+def get_current_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+) -> AuthUser:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise _unauthorized()
+
+    claims = verify_firebase_token(credentials.credentials)
+    uid = claims.get("uid") or claims.get("user_id") or claims.get("sub")
+    if not uid or not isinstance(uid, str):
+        raise _unauthorized("Invalid authentication token.")
+
+    email = claims.get("email")
+    email_verified = bool(claims.get("email_verified", False))
+    admin = _is_admin(uid, email if isinstance(email, str) else None, claims)
+
+    # Available to route handlers without re-parsing the token.
+    request.state.uid = uid
+    request.state.is_admin = admin
+
+    return AuthUser(
+        uid=uid,
+        email=email if isinstance(email, str) else None,
+        email_verified=email_verified,
+        admin=admin,
+        claims=claims,
+    )
+
+
+def require_admin(user: AuthUser = Depends(get_current_user)) -> AuthUser:
+    # Re-check the server-side allowlist/claim in addition to the flag resolved
+    # by get_current_user: authorization must never depend on a single boolean
+    # copied onto an object.
+    if not (
+        user.admin
+        or _is_admin(user.uid, user.email, user.claims)
+    ):
+        # Authenticated but not authorized.  Do not reveal admin configuration.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator access required.",
+        )
+    return user

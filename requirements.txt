@@ -10,3 +10,25 @@ jinja2>=3.1.4
 aiofiles>=23.2.1
 httpx>=0.27.0
 razorpay>=1.4.0
+# Firebase Admin SDK: server-side ID-token verification and Realtime Database
+# access. Required for every authenticated endpoint.
+firebase-admin>=7.0.0
+
+# ---------------------------------------------------------------------------
+# LaTeX -> PDF compilation (POST /resume/compile)
+# ---------------------------------------------------------------------------
+# The PDF engine itself (pdflatex) is a *system* dependency, not a Python
+# package, so pip cannot install it. The backend resolves it at runtime:
+#
+#   pdflatex -> xelatex -> lualatex -> backend/bin/tectonic -> texlive.net API
+#
+# Install a TeX distribution and make sure `pdflatex` is on PATH:
+#   Windows (per-user, no admin):  winget install MiKTeX.MiKTeX
+#   Debian/Ubuntu:                 apt-get install -y texlive-latex-recommended \
+#                                    texlive-latex-extra texlive-fonts-recommended
+#   macOS:                         brew install --cask mactex-no-gui
+#
+# Configure with LATEX_ENGINE (default: pdflatex) and LATEX_MAX_RETRIES.
+#
+# httpx (above) is the only Python package this feature needs — it powers the
+# texlive.net fallback when no local engine is installed.

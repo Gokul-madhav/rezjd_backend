@@ -2,6 +2,7 @@
 All GPT interactions are centralised here.
 """
 import json
+import logging
 import uuid
 from typing import List
 
@@ -11,6 +12,8 @@ from openai import OpenAI
 
 from app.config import (
     OPENAI_API_KEY,
+    OPENAI_TIMEOUT_SECONDS,
+    OPENAI_MAX_RETRIES,
     MODEL_ANALYZE,
     MODEL_QUESTIONS,
     MODEL_SUGGESTIONS,
@@ -18,6 +21,7 @@ from app.config import (
     MODEL_LATEX,
     MODEL_LATEX_REPAIR,
 )
+
 from app.models import (
     AnalyzeResponse,
     QAPair,
@@ -26,11 +30,40 @@ from app.models import (
     SuggestionsResponse,
 )
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+logger = logging.getLogger(__name__)
+
+client = None
+
+
+def _get_client():
+    """
+    Lazily build the OpenAI client.
+
+    The client is created on first use instead of at import time so the API
+    can boot (and serve non-GPT endpoints such as LaTeX -> PDF compilation)
+    even when no OPENAI_API_KEY is configured.
+
+    A bounded timeout and a small retry count keep a hung provider from tying
+    up a request indefinitely.  The SDK retries only idempotent transport
+    failures; application-level retries stay explicit in the routers.
+    """
+    global client
+    if not OPENAI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="AI features are temporarily unavailable.",
+        )
+    if client is None:
+        client = OpenAI(
+            api_key=OPENAI_API_KEY,
+            timeout=float(OPENAI_TIMEOUT_SECONDS),
+            max_retries=OPENAI_MAX_RETRIES,
+        )
+    return client
 
 
 def _chat(system: str, user: str, model: str, temperature: float = 0.3) -> str:
-    response = client.chat.completions.create(
+    response = _get_client().chat.completions.create(
         model=model,
         temperature=temperature,
         messages=[
@@ -38,7 +71,8 @@ def _chat(system: str, user: str, model: str, temperature: float = 0.3) -> str:
             {"role": "user", "content": user},
         ],
     )
-    return response.choices[0].message.content.strip()
+    content = response.choices[0].message.content or ""
+    return content.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -620,15 +654,22 @@ OUTPUT RULES:
     full_latex = preamble.strip() + "\n" + body.strip()
 
     # Embed the RezJd watermark as an invisible 1pt white text node
-    # just before \end{document} so pdfplumber can detect it on re-upload
+    # just before \end{document} so pdfplumber can detect it on re-upload.
+    # Requires a color package (\color) — skip it if the preamble has none,
+    # otherwise the watermark itself would break the compile.
     from app.services.extractor import REZJD_WATERMARK
+    has_color_pkg = (
+        "\\usepackage{xcolor}" in full_latex
+        or "\\usepackage{color}" in full_latex
+        or "\\usepackage[usenames,dvipsnames]{color}" in full_latex
+    )
     watermark_tex = (
         "\n% RezJd watermark\n"
         "\\begingroup\\color{white}\\fontsize{1pt}{1pt}\\selectfont"
         f"\\mbox{{{REZJD_WATERMARK}}}"
         "\\endgroup\n"
     )
-    if "\\end{document}" in full_latex:
+    if "\\end{document}" in full_latex and has_color_pkg:
         full_latex = full_latex.replace("\\end{document}", watermark_tex + "\\end{document}", 1)
 
     return full_latex

@@ -1,0 +1,77 @@
+"""Shared pytest fixtures.
+
+The suite runs entirely against the in-memory persistence adapter and never
+talks to Firebase, Razorpay or OpenAI. Environment variables are set before
+``main`` is imported so configuration is deterministic even when the developer
+has a local ``.env`` file.
+"""
+from __future__ import annotations
+
+import os
+
+# Must run before `import main` / `import app.config`.
+os.environ["REZJD_STORE"] = "memory"
+os.environ["APP_ENV"] = "development"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+os.environ["OPENAI_API_KEY"] = ""
+os.environ["RAZORPAY_KEY_ID"] = "rzp_test_key"
+os.environ["RAZORPAY_KEY_SECRET"] = "test_secret"
+os.environ["FIREBASE_DATABASE_URL"] = ""
+os.environ["ADMIN_UIDS"] = ""
+os.environ["ADMIN_EMAILS"] = ""
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import main  # noqa: E402
+from app import rate_limit  # noqa: E402
+from app.auth import AuthUser, get_current_user  # noqa: E402
+from app.services import gpt_service, payments  # noqa: E402
+from app.services.db import get_database, reset_memory_store_for_tests  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def clean_state():
+    """Give every test a fresh in-memory database and limiter buckets."""
+    reset_memory_store_for_tests()
+    rate_limit.reset_for_tests()
+    payments.reset_for_tests()
+    gpt_service.client = None
+    yield
+    main.app.dependency_overrides.clear()
+    reset_memory_store_for_tests()
+    rate_limit.reset_for_tests()
+
+
+@pytest.fixture()
+def client():
+    return TestClient(main.app, raise_server_exceptions=False)
+
+
+@pytest.fixture()
+def auth_as(client):
+    """Authenticate requests as a fixed user (optionally an admin)."""
+
+    def _set(
+        uid: str = "user-1",
+        email: str = "user@example.com",
+        admin: bool = False,
+        email_verified: bool = True,
+    ):
+        user = AuthUser(
+            uid=uid, email=email, admin=admin, email_verified=email_verified
+        )
+        main.app.dependency_overrides[get_current_user] = lambda: user
+        return user
+
+    return _set
+
+
+@pytest.fixture()
+def db():
+    return get_database()
+
+
+def seed_user(uid: str, credits: int = 0, **extra) -> None:
+    node = {"credits": credits, **extra}
+    get_database().set(f"users/{uid}", node)
