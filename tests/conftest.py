@@ -19,6 +19,8 @@ os.environ["RAZORPAY_KEY_SECRET"] = "test_secret"
 os.environ["FIREBASE_DATABASE_URL"] = ""
 os.environ["ADMIN_UIDS"] = ""
 os.environ["ADMIN_EMAILS"] = ""
+os.environ["DATABASE_URL"] = ""
+os.environ["CAREER_BROWSER_RENDERING"] = "false"  # never launch Chromium in unit tests
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -75,3 +77,37 @@ def db():
 def seed_user(uid: str, credits: int = 0, **extra) -> None:
     node = {"credits": credits, **extra}
     get_database().set(f"users/{uid}", node)
+
+
+@pytest.fixture()
+def sql_engine():
+    """Isolated in-memory SQLite bound to the app's session layer."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+
+    from app.db import Base
+    from app.db.session import configure_test_engine, reset_test_engine
+
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    configure_test_engine(engine)
+    try:
+        yield engine
+    finally:
+        reset_test_engine()
+        engine.dispose()
+
+
+@pytest.fixture()
+def db_session(sql_engine):
+    from sqlalchemy.orm import sessionmaker
+
+    session = sessionmaker(bind=sql_engine, autoflush=False, expire_on_commit=False)()
+    try:
+        yield session
+    finally:
+        session.close()

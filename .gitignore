@@ -8,6 +8,10 @@ __pycache__/
 !.env.example
 # Alternate env file that held live credentials
 rezjd_backend.env
+# Firebase Admin service-account keys
+secrets/
 # Locally generated compile artefacts
 *.pdf
 .DS_Store
+# Local server logs
+*.log

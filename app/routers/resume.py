@@ -1,16 +1,24 @@
 import asyncio
 import logging
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy.orm import Session
 
 from app import config
 from app.auth import AuthUser, get_current_user
+from app.deps import get_optional_db, get_or_create_db_user
 from app.models import (
     CompileResumeRequest,
     GenerateResumeRequest,
     GenerateResumeResponse,
 )
 from app.rate_limit import user_rate_limit
+from app.services.career import (
+    ResumeNotFoundError,
+    VersionConflictError,
+    persist_generated_resume,
+)
 from app.services.gpt_service import (
     calculate_updated_scores,
     generate_latex_resume,
@@ -38,11 +46,17 @@ def get_templates():
 async def generate_resume(
     payload: GenerateResumeRequest,
     user: AuthUser = Depends(get_current_user),
+    db: Optional[Session] = Depends(get_optional_db),
 ):
     """
     Generate LaTeX source + updated ATS/match scores in parallel.
 
     Authenticated and rate-limited; not billed (analysis is the billable step).
+
+    When PostgreSQL is configured, a successful generation is also recorded in
+    the Resume Library.  Persistence is deliberately best-effort: a database
+    outage must not turn a successful generation into an error or cause the
+    client to repeat an AI call.
     """
     if not payload.resume_text.strip():
         raise HTTPException(status_code=400, detail="resume_text is empty.")
@@ -71,10 +85,60 @@ async def generate_resume(
             detail="Resume generation is temporarily unavailable.",
         )
 
+    persisted: dict = {}
+    warning: Optional[str] = None
+    if db is None:
+        warning = (
+            "Career Workspace storage is not configured, so this resume was not "
+            "added to your Resume Library. Your generated resume is unaffected."
+        )
+    else:
+        try:
+            db_user = get_or_create_db_user(db, user)
+            persisted = persist_generated_resume(
+                db,
+                db_user,
+                resume_id=payload.resume_id,
+                title=payload.resume_title,
+                target_role=payload.target_role,
+                target_company=payload.target_company,
+                source_resume_filename=payload.source_resume_filename,
+                job_description=payload.jd_text,
+                template_id=payload.template_id,
+                latex_source=latex,
+                ats_score=scores["updated_ats_score"],
+                job_match_score=scores["updated_match_score"],
+                target_pages=payload.target_pages,
+            )
+        except ResumeNotFoundError:
+            db.rollback()
+            warning = (
+                "The selected Resume Library record was not found, so this "
+                "generation was not saved. Your generated resume is unaffected."
+            )
+        except VersionConflictError:
+            db.rollback()
+            logger.warning("Resume version allocation conflicted repeatedly")
+            warning = (
+                "This generation could not be assigned a version number and was "
+                "not saved to the Resume Library. Your generated resume is unaffected."
+            )
+        except Exception:
+            db.rollback()
+            logger.exception("Could not persist generated resume metadata")
+            warning = (
+                "Resume generated successfully, but it could not be saved to your "
+                "Resume Library. Your LaTeX and PDF are unaffected; do not regenerate."
+            )
+
     return GenerateResumeResponse(
         latex_source=latex,
         updated_ats_score=scores["updated_ats_score"],
         updated_match_score=scores["updated_match_score"],
+        resume_id=persisted.get("resume_id"),
+        resume_version_id=persisted.get("resume_version_id"),
+        version_number=persisted.get("version_number"),
+        persistence_warning=warning,
     )
 
 

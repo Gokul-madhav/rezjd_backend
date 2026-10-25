@@ -37,7 +37,12 @@ def _build_credential():
         return credentials.Certificate(info)
 
     if config.FIREBASE_SERVICE_ACCOUNT_FILE:
-        return credentials.Certificate(config.FIREBASE_SERVICE_ACCOUNT_FILE)
+        try:
+            return credentials.Certificate(config.FIREBASE_SERVICE_ACCOUNT_FILE)
+        except (OSError, ValueError) as exc:
+            raise FirebaseUnavailable(
+                "Firebase service account file is missing or invalid"
+            ) from exc
 
     # Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS, workload
     # identity, etc.).  This is the preferred production path.

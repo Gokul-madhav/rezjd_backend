@@ -48,6 +48,38 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
         raise ValueError(f"Unsupported file type: {filename}")
 
 
+def extract_links(file_bytes: bytes, filename: str) -> list[str]:
+    """Return hyperlink targets embedded in a PDF/DOCX (e.g. a "LinkedIn" label).
+
+    Best-effort: any parsing problem returns an empty list.
+    """
+    lower = filename.lower()
+    links: list[str] = []
+    try:
+        if lower.endswith(".pdf"):
+            with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+                for page in pdf.pages[: config.MAX_PDF_PAGES]:
+                    for link in page.hyperlinks or []:
+                        uri = link.get("uri")
+                        if isinstance(uri, str):
+                            links.append(uri)
+        elif lower.endswith(".docx"):
+            doc = Document(io.BytesIO(file_bytes))
+            for rel in doc.part.rels.values():
+                if rel.is_external and "hyperlink" in rel.reltype:
+                    links.append(rel.target_ref)
+    except Exception:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for link in links:
+        link = link.strip()
+        if link.lower().startswith(("http://", "https://")) and link not in seen and len(link) <= 500:
+            seen.add(link)
+            out.append(link)
+    return out[:50]
+
+
 def is_rezjd_generated(text: str) -> bool:
     """Return True if the extracted text contains the RezJd watermark."""
     return REZJD_WATERMARK in text

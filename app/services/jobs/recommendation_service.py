@@ -1,0 +1,266 @@
+"""Profile loading, match persistence, recommendations and in-app alerts.
+
+Matches are cached in ``job_matches`` keyed by (user, job, algorithm
+version). A cached row is reused only while ``profile_version`` (a hash of
+the profile inputs, job content and weights) is unchanged, so edits to the
+profile, preferences, job or weights refresh scores lazily on next request.
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Iterable, Optional
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, defer, selectinload
+
+from app import config
+from app.db.job_models import Job, JobMatch, JobPreference, Notification, SavedJob
+from app.db.models import CareerProfile, Experience, Project, Skill, User, UserSkill
+from app.services.jobs.matching_service import (
+    ALGORITHM_VERSION,
+    JobInput,
+    MatchResult,
+    ProfileInput,
+    compute_match,
+    freshness,
+    input_version,
+    label_for,
+)
+from app.services.jobs.normalization import normalize_key
+
+logger = logging.getLogger(__name__)
+
+_SUMMARY_WORD_LIMIT = 25
+
+
+def load_profile_input(db: Session, user: User) -> ProfileInput:
+    profile = db.scalar(select(CareerProfile).where(CareerProfile.user_id == user.id))
+    prefs = db.scalar(select(JobPreference).where(JobPreference.user_id == user.id))
+    skills = list(db.scalars(
+        select(Skill.name).join(UserSkill, UserSkill.skill_id == Skill.id).where(UserSkill.user_id == user.id)
+    ))
+    experiences = list(db.scalars(
+        select(Experience).where(Experience.user_id == user.id)
+        .order_by(Experience.is_current.desc(), Experience.start_date.desc().nulls_last())
+    ))
+    tech: list[str] = []
+    for project in db.scalars(select(Project).where(Project.user_id == user.id)):
+        tech.extend(t for t in (project.technologies or []) if isinstance(t, str))
+
+    target_roles = list(prefs.target_roles) if prefs and prefs.target_roles else []
+    if not target_roles and profile and profile.target_roles:
+        target_roles = list(profile.target_roles)
+    locations = list(prefs.preferred_locations) if prefs and prefs.preferred_locations else []
+    if not locations and profile and profile.preferred_locations:
+        locations = list(profile.preferred_locations)
+    required_pref_skills = list(prefs.required_skills) if prefs else []
+
+    summary_terms: list[str] = []
+    if profile and profile.professional_summary:
+        from app.services.jobs.skills_vocab import extract_skills
+
+        summary_terms = extract_skills(profile.professional_summary)[:_SUMMARY_WORD_LIMIT]
+
+    years = float(profile.years_of_experience) if profile and profile.years_of_experience is not None else None
+    current = profile.professional_title if profile and profile.professional_title else None
+    if not current:
+        cur = next((e for e in experiences if e.is_current), None)
+        current = cur.job_title if cur else None
+
+    return ProfileInput(
+        skills=sorted(set(skills + required_pref_skills), key=str.casefold),
+        target_roles=target_roles,
+        current_title=current,
+        past_titles=[e.job_title for e in experiences if e.job_title and e.job_title != current][:5],
+        years_of_experience=years,
+        project_technologies=sorted(set(tech), key=str.casefold),
+        preferred_locations=locations,
+        preferred_countries=list(prefs.preferred_countries) if prefs else [],
+        preferred_workplace_types=list(prefs.preferred_workplace_types) if prefs else [],
+        preferred_employment_types=list(prefs.preferred_employment_types) if prefs else [],
+        minimum_salary=float(prefs.minimum_salary) if prefs and prefs.minimum_salary is not None else None,
+        salary_currency=prefs.salary_currency if prefs else None,
+        salary_period=prefs.salary_period if prefs else None,
+        summary_keywords=summary_terms,
+    )
+
+
+def get_preferences(db: Session, user: User) -> Optional[JobPreference]:
+    return db.scalar(select(JobPreference).where(JobPreference.user_id == user.id))
+
+
+def _persist(db: Session, user: User, job: Job, result: MatchResult, version: str,
+             existing: Optional[JobMatch]) -> JobMatch:
+    row = existing or JobMatch(user_id=user.id, job_id=job.id, algorithm_version=ALGORITHM_VERSION)
+    row.profile_version = version
+    row.match_score = result.score
+    row.skill_match_score = result.component("skills")
+    row.role_match_score = result.component("role")
+    row.experience_match_score = result.component("experience")
+    row.location_match_score = result.component("location")
+    row.description_match_score = result.component("description")
+    row.salary_match_score = result.component("salary")
+    row.matched_skills = result.matched_skills
+    row.missing_skills = result.missing_skills
+    row.explanation = result.explanation()
+    row.computed_at = datetime.now(timezone.utc)
+    if existing is None:
+        db.add(row)
+    return row
+
+
+def match_jobs(
+    db: Session, user: User, jobs: Iterable[Job], profile: Optional[ProfileInput] = None,
+    *, persist: bool = True,
+) -> dict[uuid.UUID, JobMatch]:
+    """Return fresh match rows for ``jobs`` (bounded by the caller)."""
+    jobs = list(jobs)
+    if not jobs:
+        return {}
+    profile = profile or load_profile_input(db, user)
+    existing = {
+        m.job_id: m for m in db.scalars(
+            select(JobMatch).where(
+                JobMatch.user_id == user.id,
+                JobMatch.algorithm_version == ALGORITHM_VERSION,
+                JobMatch.job_id.in_([j.id for j in jobs]),
+            )
+        )
+    }
+    out: dict[uuid.UUID, JobMatch] = {}
+    dirty = False
+    for job in jobs:
+        job_input = JobInput.from_job(job)
+        version = input_version(profile, job_input)
+        cached = existing.get(job.id)
+        if cached is not None and cached.profile_version == version:
+            out[job.id] = cached
+            continue
+        result = compute_match(profile, job_input)
+        out[job.id] = _persist(db, user, job, result, version, cached)
+        dirty = True
+    if dirty and persist:
+        try:
+            db.commit()
+        except IntegrityError:
+            # Concurrent request scored the same job first; scores are
+            # deterministic so the other row is equivalent.
+            db.rollback()
+    return out
+
+
+def _age_days(job: Job, now: datetime) -> Optional[float]:
+    ref = job.posted_at or job.first_seen_at
+    if ref is None:
+        return None
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return (now - ref).total_seconds() / 86400
+
+
+def recommend(
+    db: Session, user: User, *, limit: int = 20, offset: int = 0, min_score: int = 0,
+) -> tuple[list[tuple[Job, JobMatch, float, str]], int, ProfileInput]:
+    """Rank recent active jobs for the user. Returns (items, total_ranked, profile)."""
+    profile = load_profile_input(db, user)
+    prefs = get_preferences(db, user)
+    excluded = {normalize_key(c, company=True) for c in (prefs.excluded_companies if prefs else []) if c}
+
+    stmt = (
+        select(Job).options(defer(Job.description), selectinload(Job.source))
+        .where(Job.status == "active")
+        .order_by(Job.posted_at.desc().nulls_last(), Job.first_seen_at.desc())
+        .limit(config.JOB_RECOMMEND_CANDIDATES)
+    )
+    if prefs and prefs.preferred_employment_types:
+        stmt = stmt.where(
+            (Job.employment_type.in_(prefs.preferred_employment_types)) | (Job.employment_type.is_(None))
+        )
+    candidates = [j for j in db.scalars(stmt) if j.normalized_company_key not in excluded]
+    matches = match_jobs(db, user, candidates, profile)
+    saved_ids = set(db.scalars(select(SavedJob.job_id).where(SavedJob.user_id == user.id)))
+
+    now = datetime.now(timezone.utc)
+    w_match, w_fresh = config.JOB_RECOMMEND_MATCH_WEIGHT, config.JOB_RECOMMEND_FRESHNESS_WEIGHT
+    ranked: list[tuple[Job, JobMatch, float, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for job in candidates:
+        match = matches.get(job.id)
+        if match is None or match.match_score < min_score:
+            continue
+        key = (job.normalized_company_key, job.normalized_title_key)
+        if key in seen_keys:
+            continue  # same role listed in many locations: show once
+        seen_keys.add(key)
+        fresh = freshness(_age_days(job, now))
+        rank = (match.match_score / 100) * w_match + fresh * w_fresh
+        if job.id in saved_ids:
+            rank -= 0.05  # already saved: keep, but favour new discoveries
+        ranked.append((job, match, round(rank, 4), _reason(match, fresh)))
+    ranked.sort(key=lambda r: (-r[2], -r[1].match_score, str(r[0].id)))
+    return ranked[offset:offset + limit], len(ranked), profile
+
+
+def _reason(match: JobMatch, fresh: float) -> str:
+    exp = match.explanation or {}
+    parts: list[str] = []
+    if match.matched_skills:
+        parts.append(f"matches {len(match.matched_skills)} of your skills ({', '.join(match.matched_skills[:3])})")
+    dims = {d["key"]: d for d in exp.get("dimensions", [])}
+    role = dims.get("role")
+    if role and role.get("score") is not None and role["score"] >= 60:
+        parts.append("aligns with your target role")
+    loc = dims.get("location")
+    if loc and loc.get("score") == 100:
+        parts.append("fits your location preferences")
+    if fresh >= 0.8:
+        parts.append("recently posted")
+    if not parts:
+        return f"{label_for(match.match_score)[1]} based on the information available."
+    text = "; ".join(parts)
+    return text[0].upper() + text[1:] + "."
+
+
+def create_job_alerts(db: Session, job_ids: list[uuid.UUID]) -> int:
+    """Notify opted-in users about newly ingested jobs scoring >= their threshold.
+
+    Bounded: at most 200 opted-in users × the new jobs of one run.
+    """
+    if not job_ids:
+        return 0
+    prefs_rows = list(db.scalars(
+        select(JobPreference).where(JobPreference.alerts_enabled.is_(True)).limit(200)
+    ))
+    if not prefs_rows:
+        return 0
+    jobs = list(db.scalars(select(Job).where(Job.id.in_(job_ids[:500]), Job.status == "active")))
+    created = 0
+    for prefs in prefs_rows:
+        user = db.get(User, prefs.user_id)
+        if user is None:
+            continue
+        threshold = prefs.alert_min_score if prefs.alert_min_score is not None else config.JOB_ALERT_MIN_SCORE
+        excluded = {normalize_key(c, company=True) for c in prefs.excluded_companies or []}
+        matches = match_jobs(db, user, [j for j in jobs if j.normalized_company_key not in excluded])
+        strong = sorted(
+            ((j, matches[j.id]) for j in jobs if j.id in matches and matches[j.id].match_score >= threshold),
+            key=lambda p: -p[1].match_score,
+        )[:10]
+        for job, match in strong:
+            note = Notification(
+                user_id=user.id, type="job_match", related_job_id=job.id,
+                title=f"New {match.match_score}% match: {job.title}"[:200],
+                message=f"{job.company_name} · {job.location or 'Location not specified'}"[:1000],
+            )
+            try:
+                with db.begin_nested():
+                    db.add(note)
+                    db.flush()
+                created += 1
+            except IntegrityError:
+                pass
+    db.commit()
+    return created

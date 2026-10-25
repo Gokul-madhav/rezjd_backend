@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 
 from app import config
 from app.rate_limit import public_rate_limit
-from app.services.extractor import extract_text, is_rezjd_generated
+from app.services.extractor import extract_links, extract_text, is_rezjd_generated
 from app.services.upload_security import (
     UploadValidationError,
     sanitize_filename,
@@ -75,6 +75,7 @@ async def upload_resume(file: UploadFile = File(...)):
         "text": text,
         "truncated": truncated,
         "is_rezjd_generated": is_rezjd_generated(text),
+        "links": extract_links(data, filename),
     }
 
 

@@ -4,12 +4,17 @@ FastAPI service for RezJd: resume/JD analysis, question and suggestion generatio
 generation and PDF compilation, Firebase-backed credits, Razorpay payments, and admin analytics.
 
 Phase 0 hardened authentication, billing, payments, uploads, LaTeX execution, validation and
-configuration. See the project-level documentation in `../docs/`:
+configuration. Phase 1 adds the PostgreSQL-backed Career Workspace. See the project-level
+documentation in `../docs/`:
 
 - `../docs/PHASE0_AUDIT.md`
 - `../docs/PHASE0_IMPLEMENTATION.md`
 - `../docs/PHASE0_SECURITY.md`
 - `../docs/PHASE0_TEST_REPORT.md`
+- `../docs/PHASE1_IMPLEMENTATION.md`
+- `../docs/PHASE1_SUPABASE_SETUP.md`
+- `../docs/PHASE2_JOB_INTELLIGENCE.md` — Job Intelligence Engine: sources (Greenhouse / Lever
+  public boards), ingestion CLI (`python -m app.scripts.ingest_jobs`), matching, API, scheduling
 - `../docs/firebase-rules.json` (proposal — not deployed)
 
 ## Requirements
@@ -20,6 +25,7 @@ configuration. See the project-level documentation in `../docs/`:
 - Firebase project with Authentication and Realtime Database.
 - Razorpay account (test keys for local development).
 - OpenAI API key.
+- Supabase PostgreSQL project (optional — the app boots without it; workspace endpoints return 503).
 
 ## Setup
 
@@ -42,9 +48,23 @@ FIREBASE_SERVICE_ACCOUNT_FILE=C:\path\to\service-account.json
 RAZORPAY_KEY_ID=rzp_test_...
 RAZORPAY_KEY_SECRET=...
 ADMIN_UIDS=<firebase-uid>
+DATABASE_URL=postgresql://postgres:<password>@db.<project-ref>.supabase.co:5432/postgres?sslmode=require
 ```
 
 `FIREBASE_PROJECT_ID` is optional when the service account file/JSON identifies the project.
+`DATABASE_URL` is optional; leave it empty to run without the Career Workspace (workspace endpoints
+return 503). See `../docs/PHASE1_SUPABASE_SETUP.md` for Supabase setup and pooler guidance.
+
+### Database migrations
+
+```powershell
+$env:DATABASE_URL = "postgresql://postgres:<password>@db.<project-ref>.supabase.co:5432/postgres?sslmode=require"
+.venv\Scripts\python.exe -m alembic upgrade head
+.venv\Scripts\python.exe -m alembic current
+```
+
+The initial revision is `0001_initial`. Migrations are dialect-neutral and are also exercised by the
+test suite against SQLite.
 
 ### LaTeX
 
@@ -65,6 +85,7 @@ Engine order: preferred (`LATEX_ENGINE`) → other local engines → `bin/tecton
 
 - API: `http://127.0.0.1:8000`
 - Health: `GET /healthz` → `{"status":"ok","env":"development","store":"firebase"}`
+- Database health: `GET /healthz/database` → `{"status":"ok","configured":true}` (or `not_configured` / 503)
 - Docs (development only): `http://127.0.0.1:8000/docs`
 
 Startup logs a redacted configuration report. A missing dependency disables the affected endpoints
@@ -76,8 +97,13 @@ with `503` rather than silently weakening security.
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-The suite runs against an in-memory persistence adapter and mocks OpenAI/Razorpay. It never contacts
-external services. Expect `107 passed`.
+The suite runs against an in-memory persistence adapter, mocked OpenAI/Razorpay/Firebase, and an
+isolated SQLite database for the Phase 1 models and migration. It never contacts external services.
+Expect `139 passed`.
+
+Phase 1 coverage includes auth, idempotent first-login users, CRUD validation, cross-user isolation,
+duplicate handling, resume persistence/versioning, database outage behaviour and sanitized errors.
+See `../docs/PHASE1_IMPLEMENTATION.md` §10.
 
 Optional live scripts require a running backend and a Firebase ID token; without
 `REZJD_TEST_ID_TOKEN` they print `SKIPPED` and exit 0:
@@ -134,13 +160,28 @@ Authenticated: `/analyze/`, `/questions/`, `/suggestions/`, `/resume/generate`, 
 `/payment/create-order`, `/payment/verify-payment`, `/billing/state`,
 `/billing/claim-free-credit`, `/telemetry/event`, `/telemetry/login`, `/telemetry/resume`.
 
+Career Workspace (authenticated, PostgreSQL-backed, `/api/v1`):
+
+- `/api/v1/profile/me`, `/api/v1/profile/me/completion`
+- `POST /api/v1/profile/me/import-resume` — extracts career data from resume text (OpenAI) and
+  merges it into the workspace: profile fields found in the resume are updated, existing
+  experience/education/projects/skills are kept, only new ones are added
+- `/api/v1/education[/{id}]`, `/api/v1/experience[/{id}]`, `/api/v1/projects[/{id}]`
+- `/api/v1/skills`, `/api/v1/profile/me/skills[/{id}]`
+- `/api/v1/resumes`, `/api/v1/resumes/{id}`, `/api/v1/resumes/{id}/versions[/{version_id}]`
+
+`/resume/generate` accepts optional `resume_id`, `resume_title`, `target_role`, `target_company` and
+`source_resume_filename`; persistence failure never fails a successful generation.
+
 Admin: `/admin/analytics`.
 
 ## Data storage
 
-- Production: Firebase Realtime Database through the Admin SDK. Money-related writes use
+- Billing/telemetry: Firebase Realtime Database through the Admin SDK. Money-related writes use
   transactions.
-- Tests/local: `REZJD_STORE=memory` (process-local). **Refused when `APP_ENV=production`.**
+- Career Workspace: Supabase PostgreSQL via SQLAlchemy 2.x + Psycopg 3. PostgreSQL stores only the
+  new structured career data and resume metadata/LaTeX versions; PDF bytes are never stored.
+- Tests/local billing: `REZJD_STORE=memory` (process-local). **Refused when `APP_ENV=production`.**
 - Proposed least-privilege rules: `../docs/firebase-rules.json`. Deploy manually and only after
   review; see `../docs/PHASE0_SECURITY.md` §6.2.
 
@@ -161,6 +202,10 @@ Admin: `/admin/analytics`.
 | `FREE_CREDIT_AMOUNT` | 1 | one-time free credit |
 | `OPERATION_LEASE_SECONDS` | 900 | stale operation refund window |
 | `RATE_LIMIT_*_PER_MINUTE` | 5–120 | per-IP/per-UID limits |
+| `DATABASE_URL` | empty | Supabase PostgreSQL URL; empty disables workspace endpoints with 503 |
+| `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | 5 / 5 | conservative Free-plan pool |
+| `DATABASE_STATEMENT_TIMEOUT_MS` | 15000 | server-side statement timeout |
+| `DATABASE_HEALTHCHECK_TIMEOUT_SECONDS` | 5 | bound on `/healthz/database` |
 
 Secrets never appear in logs or error responses.
 
@@ -169,6 +214,12 @@ Secrets never appear in logs or error responses.
 - **503 on AI endpoints** — `OPENAI_API_KEY` missing.
 - **503 on auth/billing** — Firebase Admin credentials or `FIREBASE_DATABASE_URL` missing.
 - **503 on payments** — Razorpay keys missing.
+- **503 on `/api/v1` workspace routes** — `DATABASE_URL` missing or unreachable. Check
+  `/healthz/database`, the Supabase project state and credentials; the rest of the app still works.
+- **Resume generated but missing from the library** — generation succeeded and the DB write failed;
+  the response contains `persistence_warning`. Check the database, then generate again or retry later.
+- **Alembic cannot connect** — use the direct connection for migrations and percent-encode special
+  characters in the password. See `../docs/PHASE1_SUPABASE_SETUP.md`.
 - **Compile 422** — invalid LaTeX or no working engine; check server logs and `LATEX_ENGINE`.
 - **Admin always 403** — allowlist empty, UID mismatch, or the email is not verified.
 - **Free credit 403** — email unverified, disposable domain, or already claimed for that email.

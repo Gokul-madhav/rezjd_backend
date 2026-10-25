@@ -7,6 +7,7 @@ and job descriptions.
 from __future__ import annotations
 
 from typing import List, Literal, Optional
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -85,6 +86,15 @@ class GenerateResumeRequest(BaseModel):
     template_id: str = Field(default="professional", max_length=64)
     target_pages: Optional[int] = None
 
+    # Optional Career Workspace metadata.  These do not change generation
+    # behaviour; when present and the database is available, the successful
+    # generation is recorded in the Resume Library.
+    resume_id: Optional[UUID] = None
+    resume_title: Optional[str] = Field(default=None, max_length=200)
+    target_role: Optional[str] = Field(default=None, max_length=200)
+    target_company: Optional[str] = Field(default=None, max_length=200)
+    source_resume_filename: Optional[str] = Field(default=None, max_length=255)
+
     @field_validator("template_id")
     @classmethod
     def _valid_template(cls, value: str) -> str:
@@ -106,6 +116,12 @@ class GenerateResumeResponse(BaseModel):
     latex_source: str
     updated_ats_score: int = Field(..., ge=0, le=100)
     updated_match_score: int = Field(..., ge=0, le=100)
+    # Present when the generation was saved to the Career Workspace.
+    resume_id: Optional[UUID] = None
+    resume_version_id: Optional[UUID] = None
+    version_number: Optional[int] = None
+    # Non-fatal persistence problem; the LaTeX/PDF result is still valid.
+    persistence_warning: Optional[str] = None
 
 
 class CompileResumeRequest(BaseModel):

@@ -18,17 +18,23 @@ from typing import Awaitable, Callable
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import config
+from app.db.session import DatabaseUnavailable, check_database, dispose_engine
 from app.logging_config import configure_logging
 from app.routers import (
     admin,
+    admin_jobs,
     analyze,
     billing,
+    career,
+    jobs,
     payment,
     questions,
     resume,
+    resume_library,
     suggestions,
     telemetry,
     upload,
@@ -45,6 +51,7 @@ async def lifespan(app: FastAPI):
     config.validate_startup_config()
     logger.info("RezJd API starting (env=%s)", config.APP_ENV)
     yield
+    dispose_engine()
     logger.info("RezJd API shutting down")
 
 
@@ -228,7 +235,7 @@ async def request_logging(request: Request, call_next: Callable[[Request], Await
         elapsed_ms,
         client,
     )
-    if request.url.path.startswith(("/admin", "/billing", "/payment")):
+    if request.url.path.startswith(("/admin", "/billing", "/payment", "/api/v1")):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -241,7 +248,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(_origins),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Operation-ID", "X-Requested-With"],
     expose_headers=["X-Compile-Engine", "X-Compile-Attempts"],
     max_age=600,
@@ -257,6 +264,27 @@ async def _store_unavailable_handler(request: Request, exc: StoreUnavailable):
     )
 
 
+@app.exception_handler(DatabaseUnavailable)
+async def _database_unavailable_handler(request: Request, exc: DatabaseUnavailable):
+    # Never include the connection string or driver error in the response.
+    logger.error("Career database unavailable on %s: %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Career Workspace data is temporarily unavailable. Please try again."},
+    )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def _sqlalchemy_error_handler(request: Request, exc: SQLAlchemyError):
+    logger.error(
+        "Database error on %s (%s)", request.url.path, type(exc).__name__
+    )
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Career Workspace data is temporarily unavailable. Please try again."},
+    )
+
+
 app.include_router(upload.router)
 app.include_router(analyze.router)
 app.include_router(questions.router)
@@ -266,6 +294,10 @@ app.include_router(payment.router)
 app.include_router(billing.router)
 app.include_router(admin.router)
 app.include_router(telemetry.router)
+app.include_router(career.router, prefix="/api/v1")
+app.include_router(resume_library.router, prefix="/api/v1")
+app.include_router(jobs.router, prefix="/api/v1")
+app.include_router(admin_jobs.router, prefix="/api/v1")
 
 
 @app.get("/")
@@ -274,6 +306,7 @@ def root():
 
 
 @app.get("/healthz")
+@app.get("/health", include_in_schema=False)
 def healthz():
     """Liveness probe that never discloses configuration values."""
     return {
@@ -281,3 +314,11 @@ def healthz():
         "env": config.APP_ENV,
         "store": config.STORE_BACKEND,
     }
+
+
+@app.get("/healthz/database")
+def healthz_database():
+    """Secret-free PostgreSQL connectivity check for the Career Workspace."""
+    report = check_database()
+    code = 503 if report.get("status") == "unavailable" else 200
+    return JSONResponse(status_code=code, content=report)

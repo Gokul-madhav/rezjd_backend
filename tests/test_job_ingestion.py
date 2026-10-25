@@ -1,0 +1,234 @@
+"""Ingestion, deduplication, staleness and retention (mocked HTTP, SQLite)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+
+from app.db.job_models import Job, JobIngestionRun, JobSkill, SavedJob
+from app.db.models import User
+from app.services.jobs.base_connector import NormalizedJob
+from app.services.jobs.deduplication import DuplicateResolver
+from app.services.jobs.ingestion_service import (
+    IngestionInProgress,
+    create_source,
+    expire_stale_jobs,
+    purge_old_records,
+    run_ingestion,
+    start_run,
+)
+from tests.jobs_helpers import gh_handler, gh_job, mock_client
+
+NOW = datetime(2026, 10, 24, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture()
+def gh_source(db_session):
+    return create_source(db_session, name="Acme", provider="greenhouse",
+                         configuration={"board_token": "acme", "company_name": "Acme"})
+
+
+def _count(db, model, *where) -> int:
+    return db.scalar(select(func.count()).select_from(model).where(*where)) or 0
+
+
+def test_first_run_creates_jobs_and_skills(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1), gh_job(2, title="Data Engineer", location="Berlin")]])
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    assert run.status == "succeeded"
+    assert (run.records_fetched, run.records_created, run.records_updated) == (2, 2, 0)
+    assert _count(db_session, Job) == 2
+    assert _count(db_session, JobSkill) > 0
+    assert gh_source.last_successful_at is not None and gh_source.last_error_summary is None
+
+
+def test_ingestion_is_idempotent(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1), gh_job(2, title="Data Engineer")]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    first_seen = db_session.scalar(select(Job.first_seen_at).where(Job.external_id == "1"))
+    skills_before = _count(db_session, JobSkill)
+    run2 = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW + timedelta(hours=6))
+    assert (run2.records_created, run2.records_updated, run2.records_unchanged) == (0, 0, 2)
+    assert _count(db_session, Job) == 2
+    assert _count(db_session, JobSkill) == skills_before
+    job = db_session.scalar(select(Job).where(Job.external_id == "1"))
+    assert job.first_seen_at.replace(tzinfo=timezone.utc) == first_seen.replace(tzinfo=timezone.utc)
+    assert job.last_seen_at.replace(tzinfo=timezone.utc) == NOW + timedelta(hours=6)
+
+
+def test_changed_content_updates_existing_record_and_keeps_saved_jobs(db_session, gh_source):
+    handler, _ = gh_handler([
+        [gh_job(1, title="Backend Engineer")],
+        [gh_job(1, title="Senior Backend Engineer", content="&lt;p&gt;Now with Go and Rust.&lt;/p&gt;")],
+    ])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    job = db_session.scalar(select(Job))
+    user = User(firebase_uid="u1")
+    db_session.add(user)
+    db_session.flush()
+    db_session.add(SavedJob(user_id=user.id, job_id=job.id, notes="call recruiter"))
+    db_session.commit()
+
+    run2 = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW + timedelta(days=1))
+    assert run2.records_updated == 1 and run2.records_created == 0
+    db_session.expire_all()
+    job = db_session.scalar(select(Job))
+    assert job.title == "Senior Backend Engineer"
+    assert job.seniority_level == "senior"
+    assert set(job.required_skills) >= {"Go", "Rust"}
+    saved = db_session.scalar(select(SavedJob))
+    assert saved.job_id == job.id and saved.notes == "call recruiter"
+
+
+def test_duplicate_external_ids_in_one_response_are_skipped(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1), gh_job(1)]])
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    assert run.records_created == 1 and run.records_skipped == 1
+
+
+def test_invalid_records_do_not_block_valid_ones(db_session, gh_source):
+    bad = {"id": 9, "title": "Bad", "absolute_url": "javascript:alert(1)"}
+    handler, _ = gh_handler([[gh_job(1), bad]])
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    assert run.status == "partial"
+    assert run.records_created == 1 and run.records_skipped == 1 and run.error_count == 1
+
+
+def test_failed_fetch_records_error_and_never_expires(db_session, gh_source, monkeypatch):
+    monkeypatch.setattr("app.config.JOB_INGESTION_MAX_RETRIES", 0)
+    handler, _ = gh_handler([[gh_job(1)]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+
+    failing = mock_client(lambda r: httpx.Response(500))
+    later = NOW + timedelta(days=30)
+    run = run_ingestion(db_session, gh_source, client=failing, now=later)
+    assert run.status == "failed" and run.error_count == 1
+    assert "500" in run.error_summary
+    assert gh_source.last_error_summary
+    assert db_session.scalar(select(Job.status)) == "active"
+
+
+def test_missing_jobs_expire_only_after_stale_threshold(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1), gh_job(2, title="Data Engineer")], [gh_job(1)]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    # Job 2 disappears; within the 3-day Greenhouse threshold it stays active.
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW + timedelta(days=1))
+    assert run.records_expired == 0
+    assert db_session.scalar(select(Job.status).where(Job.external_id == "2")) == "active"
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW + timedelta(days=4))
+    assert run.records_expired == 1
+    assert db_session.scalar(select(Job.status).where(Job.external_id == "2")) == "expired"
+    assert db_session.scalar(select(Job.status).where(Job.external_id == "1")) == "active"
+
+
+def test_expired_job_reactivates_when_seen_again(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1)], [], [gh_job(1)]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW + timedelta(days=5))
+    assert db_session.scalar(select(Job.status)) == "expired"
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW + timedelta(days=6))
+    assert run.records_updated == 1
+    assert db_session.scalar(select(Job.status)) == "active"
+
+
+def test_past_deadline_expires(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1, application_deadline="2026-10-01T00:00:00Z")]])
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    assert run.records_expired == 1
+    assert db_session.scalar(select(Job.status)) == "expired"
+
+
+def test_per_source_stale_days_override(db_session):
+    source = create_source(db_session, name="Slow", provider="greenhouse",
+                           configuration={"board_token": "slow", "stale_days": 10})
+    handler, _ = gh_handler([[gh_job(1)], []])
+    run_ingestion(db_session, source, client=mock_client(handler), now=NOW)
+    run_ingestion(db_session, source, client=mock_client(handler), now=NOW + timedelta(days=5))
+    assert db_session.scalar(select(Job.status)) == "active"
+    expire_stale_jobs(db_session, source, NOW + timedelta(days=11))
+    assert db_session.scalar(select(Job.status)) == "expired"
+
+
+def test_concurrent_run_is_refused(db_session, gh_source):
+    start_run(db_session, gh_source, "cli")
+    with pytest.raises(IngestionInProgress):
+        start_run(db_session, gh_source, "admin")
+
+
+def test_cross_source_duplicate_by_canonical_url(db_session, gh_source):
+    lever = create_source(db_session, name="Acme Lever", provider="lever",
+                          configuration={"site": "acme", "company_name": "Acme"})
+    handler, _ = gh_handler([[gh_job(1)]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    posting = [{"id": "lv-1", "text": "Backend Engineer",
+                "hostedUrl": "https://boards.greenhouse.io/acme/jobs/1?utm_source=x",
+                "categories": {"location": "Remote, India"}}]
+    run = run_ingestion(db_session, lever, now=NOW,
+                        client=mock_client(lambda r: httpx.Response(200, json=posting)))
+    assert run.records_created == 0 and run.records_skipped == 1
+    assert _count(db_session, Job) == 1
+    assert db_session.scalar(select(Job.source_id)) == gh_source.id  # provenance kept
+
+
+def test_cross_source_duplicate_by_company_title_location(db_session, gh_source):
+    lever = create_source(db_session, name="Acme Lever", provider="lever",
+                          configuration={"site": "acme", "company_name": "Acme Inc."})
+    handler, _ = gh_handler([[gh_job(1, title="Backend Engineer", location="Berlin")]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    posting = [{"id": "lv-9", "text": "Backend  engineer", "hostedUrl": "https://jobs.lever.co/acme/lv-9",
+                "categories": {"location": "Berlin"}}]
+    run_ingestion(db_session, lever, now=NOW, client=mock_client(lambda r: httpx.Response(200, json=posting)))
+    assert _count(db_session, Job) == 1
+
+
+def test_different_jobs_same_company_stay_separate(db_session, gh_source):
+    handler, _ = gh_handler([[
+        gh_job(1, title="Backend Engineer", location="Berlin"),
+        gh_job(2, title="Backend Engineer", location="London"),
+        gh_job(3, title="Frontend Engineer", location="Berlin"),
+        gh_job(4, title="Backend Engineer", location="Berlin"),  # second opening, same source
+    ]])
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    assert run.records_created == 4
+    assert _count(db_session, Job) == 4
+
+
+def test_resolver_priority_order(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1)]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    item = NormalizedJob(external_id="1", title="Totally different", company_name="Other",
+                         application_url="https://elsewhere.io/x").finalize()
+    resolver = DuplicateResolver(db_session, gh_source.id, [item])
+    assert resolver.resolve(item).reason == "external_id"
+
+
+def test_purge_keeps_saved_and_active_jobs(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1), gh_job(2, title="Data Engineer"), gh_job(3, title="PM")]])
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    old = NOW - timedelta(days=400)
+    jobs = {j.external_id: j for j in db_session.scalars(select(Job))}
+    for ext in ("1", "2"):
+        jobs[ext].status = "expired"
+        jobs[ext].status_changed_at = old
+    user = User(firebase_uid="saver")
+    db_session.add(user)
+    db_session.flush()
+    db_session.add(SavedJob(user_id=user.id, job_id=jobs["2"].id))
+    db_session.add(JobIngestionRun(source_id=gh_source.id, status="succeeded", started_at=old))
+    db_session.commit()
+    result = purge_old_records(db_session, NOW)
+    assert result == {"jobs_deleted": 1, "runs_deleted": 1}
+    assert sorted(db_session.scalars(select(Job.external_id))) == ["2", "3"]
+
+
+def test_unexpected_connector_exception_is_recorded(db_session, gh_source, monkeypatch):
+    from app.services.jobs import greenhouse_connector
+
+    def boom(self, cfg, client=None):
+        raise KeyError("surprise")
+
+    monkeypatch.setattr(greenhouse_connector.GreenhouseConnector, "fetch_jobs", boom)
+    run = run_ingestion(db_session, gh_source, now=NOW)
+    assert run.status == "failed" and "KeyError" in run.error_summary

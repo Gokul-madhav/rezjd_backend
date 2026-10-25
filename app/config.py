@@ -49,7 +49,10 @@ def _env_bool(name: str, default: bool) -> bool:
 
 def _env_list(name: str, default: Iterable[str] = ()) -> tuple[str, ...]:
     raw = os.getenv(name)
-    if raw is None:
+    # A key present but blank means "not set", so documented defaults still
+    # apply; otherwise an empty `ALLOWED_ORIGINS=` in .env would deny every
+    # cross-origin request instead of falling back to the default origins.
+    if raw is None or not raw.strip():
         return tuple(default)
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
@@ -98,6 +101,38 @@ FIREBASE_SERVICE_ACCOUNT_JSON = _env("FIREBASE_SERVICE_ACCOUNT_JSON", "")
 # never trust a role stored in the Realtime Database.
 ADMIN_UIDS = frozenset(_env_list("ADMIN_UIDS"))
 ADMIN_EMAILS = frozenset(email.lower() for email in _env_list("ADMIN_EMAILS"))
+
+# ---------------------------------------------------------------------------
+# PostgreSQL / Supabase (Phase 1 Career Workspace)
+#
+# This is separate from the Firebase Realtime Database used for billing and
+# legacy application state.  PostgreSQL is the source of truth only for the
+# career profile, education, experience, skills, projects, resume metadata and
+# resume version history.
+#
+# Leave DATABASE_URL empty to run the existing application without the Career
+# Workspace.  Workspace endpoints then fail closed with 503; the rest of the
+# API (auth, uploads, analysis, resume generation, billing, payments) keeps
+# working exactly as before.
+# ---------------------------------------------------------------------------
+DATABASE_URL = _env("DATABASE_URL", "")
+DATABASE_POOL_SIZE = _env_int("DATABASE_POOL_SIZE", 5, minimum=1, maximum=20)
+DATABASE_MAX_OVERFLOW = _env_int("DATABASE_MAX_OVERFLOW", 5, minimum=0, maximum=20)
+DATABASE_POOL_TIMEOUT_SECONDS = _env_int("DATABASE_POOL_TIMEOUT_SECONDS", 10, minimum=1, maximum=120)
+DATABASE_POOL_RECYCLE_SECONDS = _env_int(
+    "DATABASE_POOL_RECYCLE_SECONDS", 1800, minimum=60, maximum=86400
+)
+DATABASE_CONNECT_TIMEOUT_SECONDS = _env_int(
+    "DATABASE_CONNECT_TIMEOUT_SECONDS", 10, minimum=1, maximum=120
+)
+DATABASE_HEALTHCHECK_TIMEOUT_SECONDS = _env_int(
+    "DATABASE_HEALTHCHECK_TIMEOUT_SECONDS", 5, minimum=1, maximum=60
+)
+DATABASE_ECHO = _env_bool("DATABASE_ECHO", False)
+# Optional server-side statement timeout for PostgreSQL (milliseconds).
+DATABASE_STATEMENT_TIMEOUT_MS = _env_int(
+    "DATABASE_STATEMENT_TIMEOUT_MS", 15000, minimum=1000, maximum=300000
+)
 
 # ---------------------------------------------------------------------------
 # CORS
@@ -151,6 +186,66 @@ RATE_LIMIT_GPT_PER_MINUTE = _env_int("RATE_LIMIT_GPT_PER_MINUTE", 20, minimum=1)
 RATE_LIMIT_COMPILE_PER_MINUTE = _env_int("RATE_LIMIT_COMPILE_PER_MINUTE", 10, minimum=1)
 RATE_LIMIT_PAYMENT_PER_MINUTE = _env_int("RATE_LIMIT_PAYMENT_PER_MINUTE", 10, minimum=1)
 RATE_LIMIT_TELEMETRY_PER_MINUTE = _env_int("RATE_LIMIT_TELEMETRY_PER_MINUTE", 120, minimum=1)
+RATE_LIMIT_JOBS_PER_MINUTE = _env_int("RATE_LIMIT_JOBS_PER_MINUTE", 120, minimum=1)
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0, maximum: float = 1.0) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; using default %s", name, raw, default)
+        return default
+    return max(minimum, min(maximum, value))
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 — Job Intelligence Engine
+# ---------------------------------------------------------------------------
+# The admin-triggered API ingestion endpoint is disabled unless this is true.
+# The CLI (`python -m app.scripts.ingest_jobs`) works regardless.
+JOB_INGESTION_ENABLED = _env_bool("JOB_INGESTION_ENABLED", False)
+JOB_INGESTION_BATCH_SIZE = _env_int("JOB_INGESTION_BATCH_SIZE", 100, minimum=10, maximum=1000)
+JOB_INGESTION_MAX_JOBS_PER_SOURCE = _env_int(
+    "JOB_INGESTION_MAX_JOBS_PER_SOURCE", 2000, minimum=10, maximum=20000
+)
+JOB_INGESTION_TIMEOUT_SECONDS = _env_int("JOB_INGESTION_TIMEOUT_SECONDS", 20, minimum=3, maximum=120)
+JOB_INGESTION_MAX_RETRIES = _env_int("JOB_INGESTION_MAX_RETRIES", 3, minimum=0, maximum=6)
+JOB_INGESTION_USER_AGENT = _env(
+    "JOB_INGESTION_USER_AGENT", "RezJdJobBot/1.0 (+https://rezjd.in)"
+)
+# Days a job may go unseen (while its source keeps ingesting successfully)
+# before it is marked expired. Per-source `stale_days` overrides this.
+JOB_STALE_DAYS_DEFAULT = _env_int("JOB_STALE_DAYS_DEFAULT", 30, minimum=1, maximum=365)
+JOB_STALE_DAYS_GREENHOUSE = _env_int("JOB_STALE_DAYS_GREENHOUSE", 3, minimum=1, maximum=365)
+JOB_STALE_DAYS_LEVER = _env_int("JOB_STALE_DAYS_LEVER", 3, minimum=1, maximum=365)
+JOB_STALE_DAYS_CAREER_SITE = _env_int("JOB_STALE_DAYS_CAREER_SITE", 7, minimum=1, maximum=365)
+# Company career-site collection (robots.txt-compliant, same-site only).
+CAREER_CRAWL_MAX_PAGES = _env_int("CAREER_CRAWL_MAX_PAGES", 25, minimum=1, maximum=50)
+CAREER_CRAWL_DELAY_SECONDS = _env_float("CAREER_CRAWL_DELAY_SECONDS", 1.0, minimum=0.0, maximum=10.0)
+# Headless Chromium fallback for JavaScript-rendered career pages (Playwright).
+CAREER_BROWSER_RENDERING = _env_bool("CAREER_BROWSER_RENDERING", True)
+CAREER_BROWSER_TIMEOUT_SECONDS = _env_int("CAREER_BROWSER_TIMEOUT_SECONDS", 30, minimum=5, maximum=120)
+CAREER_BROWSER_MAX_PAGES = _env_int("CAREER_BROWSER_MAX_PAGES", 10, minimum=1, maximum=30)
+# Expired/removed jobs older than this are deleted unless a user saved them.
+JOB_RETENTION_DAYS = _env_int("JOB_RETENTION_DAYS", 180, minimum=7, maximum=3650)
+INGESTION_RUN_RETENTION_DAYS = _env_int("INGESTION_RUN_RETENTION_DAYS", 90, minimum=7, maximum=3650)
+
+JOB_MATCH_SKILL_WEIGHT = _env_float("JOB_MATCH_SKILL_WEIGHT", 0.40)
+JOB_MATCH_ROLE_WEIGHT = _env_float("JOB_MATCH_ROLE_WEIGHT", 0.20)
+JOB_MATCH_EXPERIENCE_WEIGHT = _env_float("JOB_MATCH_EXPERIENCE_WEIGHT", 0.15)
+JOB_MATCH_LOCATION_WEIGHT = _env_float("JOB_MATCH_LOCATION_WEIGHT", 0.10)
+JOB_MATCH_DESCRIPTION_WEIGHT = _env_float("JOB_MATCH_DESCRIPTION_WEIGHT", 0.10)
+JOB_MATCH_SALARY_WEIGHT = _env_float("JOB_MATCH_SALARY_WEIGHT", 0.05)
+# Recommendation ranking: final = match * W_MATCH + freshness * W_FRESH.
+JOB_RECOMMEND_MATCH_WEIGHT = _env_float("JOB_RECOMMEND_MATCH_WEIGHT", 0.85)
+JOB_RECOMMEND_FRESHNESS_WEIGHT = _env_float("JOB_RECOMMEND_FRESHNESS_WEIGHT", 0.15)
+# How many recent active jobs are scored per recommendation request.
+JOB_RECOMMEND_CANDIDATES = _env_int("JOB_RECOMMEND_CANDIDATES", 300, minimum=20, maximum=2000)
+# In-app notification threshold for new strong matches.
+JOB_ALERT_MIN_SCORE = _env_int("JOB_ALERT_MIN_SCORE", 75, minimum=0, maximum=100)
 
 
 def _redacted_presence(value: str) -> str:
@@ -197,13 +292,25 @@ def validate_startup_config() -> list[str]:
             "(FIREBASE_SERVICE_ACCOUNT_FILE/JSON or GOOGLE_APPLICATION_CREDENTIALS)"
         )
         logger.warning("Firebase Admin credentials are not configured; token verification will fail closed.")
+    elif (FIREBASE_SERVICE_ACCOUNT_FILE and not FIREBASE_SERVICE_ACCOUNT_JSON
+          and not os.path.isfile(FIREBASE_SERVICE_ACCOUNT_FILE)):
+        problems.append("FIREBASE_SERVICE_ACCOUNT_FILE points to a missing file")
+        logger.warning(
+            "FIREBASE_SERVICE_ACCOUNT_FILE does not exist; token verification will fail closed."
+        )
 
     if not ADMIN_UIDS and not ADMIN_EMAILS:
         logger.warning("No ADMIN_UIDS/ADMIN_EMAILS configured; admin analytics will deny everyone.")
 
+    if not DATABASE_URL:
+        problems.append("DATABASE_URL missing (Career Workspace endpoints will return 503)")
+        logger.warning(
+            "DATABASE_URL is not configured; Career Workspace endpoints will fail closed."
+        )
+
     logger.info(
         "Config: env=%s openai=%s razorpay=%s firebase_db=%s firebase_creds=%s "
-        "admins_uids=%d admin_emails=%d origins=%d",
+        "postgres=%s admins_uids=%d admin_emails=%d origins=%d",
         APP_ENV,
         _redacted_presence(OPENAI_API_KEY),
         _redacted_presence(RAZORPAY_KEY_SECRET),
@@ -212,6 +319,7 @@ def validate_startup_config() -> list[str]:
             FIREBASE_SERVICE_ACCOUNT_FILE or FIREBASE_SERVICE_ACCOUNT_JSON
             or os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "")
         ),
+        _redacted_presence(DATABASE_URL),
         len(ADMIN_UIDS),
         len(ADMIN_EMAILS),
         len(ALLOWED_ORIGINS),
