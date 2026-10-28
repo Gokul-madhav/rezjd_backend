@@ -1,0 +1,128 @@
+"""In-process scheduler for periodic job-source ingestion.
+
+Runs a lightweight tick (every ``JOB_SCHEDULER_TICK_SECONDS``) inside the
+FastAPI process. The global ``scheduler_settings`` row is a master on/off
+switch plus the *default* interval; each source can override its own
+interval (``JobSource.crawl_interval_minutes``), and ``JobSource.next_run_at``
+is the actual per-source due time, advanced after every run - scheduled or
+manually triggered from the admin panel - via
+``ingestion_service.advance_schedule``. Editing the admin panel changes
+behaviour immediately, no restart needed.
+
+Caveats (documented, not solved here):
+* Single-process only. Running multiple API instances would multiply
+  ingestion runs; this is fine for a single-instance deployment and should
+  be revisited before scaling horizontally.
+* A tick that runs long (e.g. the RezJd aggregator's pagination) blocks the
+  next tick, not the API itself (APScheduler runs it in a worker thread).
+"""
+from __future__ import annotations
+
+import logging
+
+from app import config
+from app.db.job_models import SCHEDULER_SETTING_ID, SchedulerSetting
+from app.db.session import session_scope
+from app.services.jobs.ingestion_service import (
+    advance_schedule,
+    due_sources,
+    purge_old_records,
+    run_ingestion,
+    utcnow,
+)
+
+logger = logging.getLogger(__name__)
+
+_scheduler = None
+
+
+def get_or_create_settings(db) -> SchedulerSetting:
+    settings = db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
+    if settings is None:
+        settings = SchedulerSetting(id=SCHEDULER_SETTING_ID, enabled=False, interval_minutes=360)
+        db.add(settings)
+        db.commit()
+        db.refresh(settings)
+    return settings
+
+
+def run_sources(db, sources, *, trigger: str, default_interval_minutes: int, now=None) -> dict:
+    """Ingest each given source once, advancing its schedule; never raises."""
+    now = now or utcnow()
+    summary = {"sources_run": 0, "sources_failed": 0, "created": 0, "updated": 0}
+    for source in sources:
+        try:
+            run = run_ingestion(db, source, trigger=trigger)
+        except Exception as exc:  # noqa: BLE001 - one source's failure must not stop the others
+            summary["sources_failed"] += 1
+            logger.warning("Ingestion failed for source %s: %s", source.id, exc)
+        else:
+            summary["sources_run"] += 1
+            if run.status == "failed":
+                summary["sources_failed"] += 1
+            summary["created"] += run.records_created
+            summary["updated"] += run.records_updated
+        advance_schedule(db, source, default_interval_minutes, now)
+    return summary
+
+
+def run_all_enabled_sources(db, *, trigger: str = "admin") -> dict:
+    """Ingest every enabled source once regardless of its schedule (the admin "run all now" button)."""
+    from app.services.jobs.ingestion_service import enabled_sources
+
+    settings = get_or_create_settings(db)
+    return run_sources(
+        db, enabled_sources(db), trigger=trigger, default_interval_minutes=settings.interval_minutes
+    )
+
+
+def _tick() -> None:
+    try:
+        with session_scope() as db:
+            settings = get_or_create_settings(db)
+            if not settings.enabled:
+                return
+            now = utcnow()
+            due = due_sources(db, default_interval_minutes=settings.interval_minutes, now=now)
+            if not due:
+                return
+            summary = run_sources(
+                db, due, trigger="schedule", default_interval_minutes=settings.interval_minutes, now=now
+            )
+            try:
+                purge_old_records(db, now=now)
+            except Exception:
+                logger.exception("Scheduled purge_old_records failed")
+            settings = db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
+            settings.last_run_at = now
+            settings.last_run_status = "failed" if summary["sources_failed"] else "succeeded"
+            settings.last_run_summary = (
+                f"{summary['sources_run']} source(s) run, {summary['sources_failed']} failed, "
+                f"{summary['created']} created, {summary['updated']} updated."
+            )[:2000]
+            db.commit()
+    except Exception:  # noqa: BLE001 - a tick must never crash the scheduler loop
+        logger.exception("Scheduler tick failed")
+
+
+def start() -> None:
+    """Start the background tick loop. Safe to call multiple times (no-op if already running)."""
+    global _scheduler
+    if not config.JOB_SCHEDULER_ENABLED or _scheduler is not None:
+        return
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    _scheduler = BackgroundScheduler(daemon=True)
+    _scheduler.add_job(
+        _tick, "interval", seconds=config.JOB_SCHEDULER_TICK_SECONDS,
+        id="job_ingestion_tick", max_instances=1, coalesce=True,
+    )
+    _scheduler.start()
+    logger.info("Job scheduler started (tick every %ss)", config.JOB_SCHEDULER_TICK_SECONDS)
+
+
+def stop() -> None:
+    global _scheduler
+    if _scheduler is not None:
+        _scheduler.shutdown(wait=False)
+        _scheduler = None

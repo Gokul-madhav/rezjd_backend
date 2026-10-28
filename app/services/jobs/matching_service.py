@@ -302,7 +302,11 @@ def _score_experience(p: ProfileInput, j: JobInput, weight: float) -> Dimension:
                          "The listing does not state an experience requirement, so it cannot be compared.")
     if low is not None and years < low:
         gap = low - years
-        score = max(0, round(100 - gap * 25))
+        # Gentle slope with a floor: most postings' stated minimums are
+        # aspirational, not hard cutoffs, so being somewhat short of one
+        # shouldn't crater the score - role/skills are what should flag a
+        # job as genuinely irrelevant, not an experience-years gap alone.
+        score = max(30, round(100 - gap * 12))
         summary = f"You have {years:g} years; the {basis} is {low}+ years."
     elif high is not None and years > high + 3:
         score = 70
@@ -331,7 +335,9 @@ def _score_location(p: ProfileInput, j: JobInput, weight: float) -> Dimension:
         elif j.workplace_type in prefs_work:
             parts.append((1.0, f"{j.workplace_type.capitalize()} matches your work-mode preference."))
         else:
-            parts.append((0.0, f"Listing is {j.workplace_type}; you prefer {', '.join(sorted(prefs_work))}."))
+            # A work-mode mismatch is a preference, not disqualifying -
+            # worth a small floor rather than zeroing the dimension out.
+            parts.append((0.25, f"Listing is {j.workplace_type}; you prefer {', '.join(sorted(prefs_work))}."))
     if prefs_loc or prefs_country:
         job_loc = normalize_key(" ".join(filter(None, [j.location, j.city, j.country])))
         if j.workplace_type == "remote" and ("remote" in prefs_loc or "remote" in prefs_work):
@@ -343,7 +349,7 @@ def _score_location(p: ProfileInput, j: JobInput, weight: float) -> Dimension:
         ):
             parts.append((1.0, f"Location “{j.location}” matches your preferences."))
         else:
-            parts.append((0.0, f"Location “{j.location}” is outside your preferred locations."))
+            parts.append((0.25, f"Location “{j.location}” is outside your preferred locations."))
     score = round(sum(s for s, _ in parts) / len(parts) * 100)
     return Dimension("location", weight, score, " ".join(t for _, t in parts))
 
@@ -392,7 +398,10 @@ def _score_salary(p: ProfileInput, j: JobInput, weight: float) -> Dimension:
     if want is None or offer is None or want <= 0:
         return Dimension("salary", weight, None, "Salary could not be compared.")
     ratio = offer / want
-    score = 100 if ratio >= 1 else max(0, round(100 - (1 - ratio) * 200))
+    # Gentler slope with a floor: salary ranges are often negotiable and
+    # listings frequently lowball the posted range, so falling short of a
+    # stated minimum shouldn't zero this dimension out.
+    score = 100 if ratio >= 1 else max(20, round(100 - (1 - ratio) * 120))
     period_note = "" if j.salary_period else " (period not stated; assumed annual)"
     return Dimension("salary", weight, score,
                      ("Listed range meets your minimum" if ratio >= 1 else "Listed range is below your minimum")

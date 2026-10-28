@@ -10,12 +10,16 @@ from __future__ import annotations
 from app.services.jobs.base_connector import ConnectorConfigError, JobSourceConnector
 from app.services.jobs.career_site_connector import CareerSiteConnector
 from app.services.jobs.greenhouse_connector import GreenhouseConnector
+from app.services.jobs.hiringcafe_connector import HiringCafeConnector
 from app.services.jobs.lever_connector import LeverConnector
 
 _CONNECTORS: dict[str, JobSourceConnector] = {
     "greenhouse": GreenhouseConnector(),
     "lever": LeverConnector(),
     "career_site": CareerSiteConnector(),
+    # Deliberate, accepted exception to the policy above - see
+    # hiringcafe_connector.py's module docstring.
+    "hiringcafe": HiringCafeConnector(),
 }
 
 

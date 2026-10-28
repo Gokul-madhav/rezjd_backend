@@ -31,7 +31,7 @@ import html as html_lib
 import json
 import logging
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -664,7 +664,10 @@ class CareerSiteConnector(JobSourceConnector):
     def fetch_jobs(self, config: dict[str, Any], *, client: Optional[httpx.Client] = None) -> list[Any]:
         return self.fetch_result(config, client=client).records
 
-    def fetch_result(self, config: dict[str, Any], *, client: Optional[httpx.Client] = None) -> FetchResult:
+    def fetch_result(
+        self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
+        on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
+    ) -> FetchResult:
         result = collect_career_site(config, client=client)
         # An ATS API returns the full board; a capped page crawl may not.
         complete = result["strategy"].startswith("ats:") or result.get("crawl_complete", False)

@@ -19,6 +19,7 @@ from app.db.job_models import EMPLOYMENT_TYPES, WORKPLACE_TYPES, Job, JobMatch, 
 from app.db.models import User
 from app.deps import get_current_db_user, get_db
 from app.rate_limit import user_rate_limit
+from app.services import storage
 from app.schemas.jobs import (
     JobDetail,
     JobListItem,
@@ -228,6 +229,8 @@ def job_detail(
     saved = db.scalar(select(SavedJob).where(SavedJob.user_id == user.id, SavedJob.job_id == job.id))
     matches = match_jobs(db, user, [job])
     detail = JobDetail.model_validate(job)
+    if job.description_html_r2_key:
+        detail.description = storage.get_job_description_html(job.description_html_r2_key) or job.description
     detail.snippet = _snippet(job)
     detail.source_provider = job.source.provider if job.source else None
     detail.is_saved = saved is not None

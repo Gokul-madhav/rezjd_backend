@@ -107,9 +107,11 @@ def test_role_not_evaluable_without_roles():
 
 def test_experience_compatibility():
     assert dim(compute_match(profile(years_of_experience=4), job()), "experience").score == 100
+    # Being short of a stated minimum is a gentle slope with a floor (30),
+    # not a cliff - most postings' minimums are aspirational, not hard cutoffs.
     below = dim(compute_match(profile(years_of_experience=1), job(experience_min_years=5)), "experience")
-    assert below.score == 0 and "5+" in below.summary
-    assert dim(compute_match(profile(years_of_experience=2), job(experience_min_years=3)), "experience").score == 75
+    assert below.score == 52 and "5+" in below.summary
+    assert dim(compute_match(profile(years_of_experience=2), job(experience_min_years=3)), "experience").score == 88
 
 
 def test_experience_missing_data_is_not_assumed_zero():
@@ -129,7 +131,7 @@ def test_experience_estimate_from_seniority_is_dampened():
 def test_location_and_remote_preferences():
     assert dim(compute_match(profile(), job()), "location").score == 100
     on = dim(compute_match(profile(), job(workplace_type="onsite", location="Paris")), "location")
-    assert on.score == 0
+    assert on.score == 25  # mismatch has a floor now, not zero - it's a preference, not disqualifying
     unknown = dim(compute_match(profile(), job(workplace_type="unknown")), "location")
     assert unknown.score == 50
     loc = dim(compute_match(profile(preferred_workplace_types=[], preferred_locations=["Bengaluru"]),
@@ -155,7 +157,7 @@ def test_salary_comparison():
                                  salary_currency="USD", salary_period="year"))
     assert dim(meets, "salary").score == 100
     low = compute_match(p, job(salary_max=Decimal("80000"), salary_currency="USD", salary_period="year"))
-    assert dim(low, "salary").score == 60
+    assert dim(low, "salary").score == 76  # gentler slope + floor than before
     other = compute_match(p, job(salary_max=Decimal("90000"), salary_currency="EUR"))
     assert dim(other, "salary").score is None
 

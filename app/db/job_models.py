@@ -59,6 +59,12 @@ class JobSource(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
     last_error_summary: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
+    # Per-source schedule override. Null means "use the global scheduler
+    # default interval" (see SchedulerSetting). Both columns already exist in
+    # the database from a previously-reverted feature (migration
+    # 0005_source_registry) - reused here rather than re-adding them.
+    crawl_interval_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("provider", "name", name="uq_job_sources_provider_name"),
@@ -78,7 +84,13 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     company_logo_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     application_url: Mapped[str] = mapped_column(String(1000), nullable=False)
     canonical_url: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True, index=True)
+    # Full HTML is kept out of Postgres when R2 is configured (see
+    # app.services.storage); description_html_r2_key points to the object
+    # there. description is the inline fallback used when R2 is disabled or
+    # a given upload failed. description_text (used for matching/search)
+    # always lives here regardless.
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description_html_r2_key: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
     description_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     employment_type: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     employment_type_raw: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
@@ -124,6 +136,11 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     status_changed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Admin-only visibility override: hidden jobs are excluded from every
+    # user-facing listing/search/match but stay in the database (distinct
+    # from `status`, which reflects the source's own posting lifecycle).
+    # Not touched by re-ingestion, so a hide decision survives future scrapes.
+    is_hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
 
     source: Mapped["JobSource"] = relationship()
     skills: Mapped[list["JobSkill"]] = relationship(
@@ -319,4 +336,24 @@ class Notification(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __table_args__ = (
         UniqueConstraint("user_id", "type", "related_job_id", name="uq_notifications_dedupe"),
         Index("ix_notifications_user_created", "user_id", "created_at"),
+    )
+
+
+SCHEDULER_SETTING_ID = "job_sources"
+
+
+class SchedulerSetting(TimestampMixin, Base):
+    """Singleton row (id=SCHEDULER_SETTING_ID) controlling the in-process job scheduler."""
+
+    __tablename__ = "scheduler_settings"
+
+    id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=360, server_default="360")
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_run_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    last_run_summary: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("interval_minutes >= 5 AND interval_minutes <= 10080", name="scheduler_interval_range"),
     )

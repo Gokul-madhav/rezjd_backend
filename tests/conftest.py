@@ -21,6 +21,14 @@ os.environ["ADMIN_UIDS"] = ""
 os.environ["ADMIN_EMAILS"] = ""
 os.environ["DATABASE_URL"] = ""
 os.environ["CAREER_BROWSER_RENDERING"] = "false"  # never launch Chromium in unit tests
+# Never let a developer's real R2 credentials leak into the test environment
+# (R2_ENABLED would flip true and _client() would try to import boto3/hit the
+# network); tests exercise storage.py via monkeypatch instead.
+os.environ["R2_ACCOUNT_ID"] = ""
+os.environ["R2_ACCESS_KEY_ID"] = ""
+os.environ["R2_SECRET_ACCESS_KEY"] = ""
+os.environ["R2_BUCKET"] = ""
+os.environ["R2_ENDPOINT_URL"] = ""
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -82,7 +90,7 @@ def seed_user(uid: str, credits: int = 0, **extra) -> None:
 @pytest.fixture()
 def sql_engine():
     """Isolated in-memory SQLite bound to the app's session layer."""
-    from sqlalchemy import create_engine
+    from sqlalchemy import create_engine, event
     from sqlalchemy.pool import StaticPool
 
     from app.db import Base
@@ -93,6 +101,10 @@ def sql_engine():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    # SQLite does not enforce FK constraints (ON DELETE CASCADE etc.) unless
+    # this pragma is set per-connection - without it, tests would pass even
+    # if a cascade only worked by accident on PostgreSQL's different default.
+    event.listen(engine, "connect", lambda conn, _: conn.execute("PRAGMA foreign_keys=ON"))
     Base.metadata.create_all(engine)
     configure_test_engine(engine)
     try:

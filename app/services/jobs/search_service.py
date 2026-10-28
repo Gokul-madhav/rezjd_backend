@@ -62,6 +62,7 @@ def build_query(db: Session, filters: JobFilters, user_id) -> tuple[Select, Opti
     # Full HTML is only needed on the detail page.
     stmt = select(Job).options(defer(Job.description), selectinload(Job.source))
     relevance = None
+    stmt = stmt.where(Job.is_hidden.is_(False))
     if not filters.include_inactive:
         stmt = stmt.where(Job.status == "active")
 

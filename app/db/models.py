@@ -355,4 +355,5 @@ from app.db.job_models import (  # noqa: E402,F401
     JobSource,
     Notification,
     SavedJob,
+    SchedulerSetting,
 )

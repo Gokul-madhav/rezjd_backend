@@ -18,13 +18,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 import httpx
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import config
 from app.db.job_models import Job, JobIngestionRun, JobSkill, JobSource, SavedJob
 from app.db.models import Skill
+from app.services import storage
 from app.services.career import get_or_create_skill, normalize_skill_name
 from app.services.jobs.base_connector import (
     ConnectorConfigError,
@@ -38,9 +39,11 @@ from app.services.jobs.source_registry import get_connector
 logger = logging.getLogger(__name__)
 
 # Fields copied from NormalizedJob onto Job when content changes.
+# ``description`` (HTML) is handled separately by _apply_description, since
+# it may be offloaded to R2 instead of stored inline.
 _JOB_FIELDS = (
     "external_id", "title", "company_name", "company_website", "company_logo_url",
-    "application_url", "canonical_url", "description", "description_text",
+    "application_url", "canonical_url", "description_text",
     "employment_type", "employment_type_raw", "workplace_type", "location", "city",
     "country", "salary_min", "salary_max", "salary_currency", "salary_period",
     "experience_min_years", "experience_max_years", "seniority_level", "department",
@@ -49,6 +52,7 @@ _JOB_FIELDS = (
     "normalized_title_key", "normalized_location_key",
 )
 _RUN_STALE_AFTER = timedelta(hours=2)
+_LAST_SEEN_TOUCH_THROTTLE = timedelta(hours=config.JOB_LAST_SEEN_TOUCH_THROTTLE_HOURS)
 
 
 def utcnow() -> datetime:
@@ -63,6 +67,28 @@ def _aware(value: Optional[datetime]) -> Optional[datetime]:
 
 class IngestionInProgress(RuntimeError):
     pass
+
+
+def mark_orphaned_runs_failed(db: Session) -> int:
+    """Fail any run still marked "running" from before this process started.
+
+    A fresh process means no thread can possibly still be working on an old
+    "running" row - it was orphaned by a crash or restart mid-run. Left
+    alone it both misleads the admin UI (looks stuck forever) and silently
+    blocks new runs for up to _RUN_STALE_AFTER via start_run()'s guard.
+    Call this once at startup, before the scheduler starts.
+    """
+    result = db.execute(
+        update(JobIngestionRun)
+        .where(JobIngestionRun.status == "running")
+        .values(
+            status="failed", completed_at=utcnow(), error_count=1,
+            error_summary="Interrupted by a server restart before this run could finish.",
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return result.rowcount or 0
 
 
 def stale_days_for(source: JobSource) -> int:
@@ -137,9 +163,34 @@ def _sync_skills(db: Session, pairs: list[tuple[Job, NormalizedJob]], cache: dic
                 db.delete(link)
 
 
+def _apply_description(job: Job, item: NormalizedJob) -> None:
+    """Store the HTML description in R2 when available, Postgres otherwise.
+
+    A previously uploaded object for this job is deleted when the HTML
+    changes or disappears, so a source that stops sending a description
+    (or switches between R2 enabled/disabled) never leaves an orphan.
+    """
+    previous_key = job.description_html_r2_key
+    html = item.description
+    if not html:
+        job.description = None
+        job.description_html_r2_key = None
+    else:
+        key = storage.put_job_description_html(job.id, html)
+        if key:
+            job.description = None
+            job.description_html_r2_key = key
+        else:
+            job.description = html
+            job.description_html_r2_key = None
+    if previous_key and previous_key != job.description_html_r2_key:
+        storage.delete_job_description_html(previous_key)
+
+
 def _apply(job: Job, item: NormalizedJob) -> None:
     for name in _JOB_FIELDS:
         setattr(job, name, getattr(item, name))
+    _apply_description(job, item)
     job.last_updated_at = item.last_updated_at or utcnow()
 
 
@@ -190,9 +241,18 @@ def _upsert_batch(
             counts["unchanged"] += 1
 
     if seen_ids:
+        # Only rewrite rows whose last_seen_at is actually stale - re-touching
+        # every active job on every run bloats Postgres with dead tuples
+        # (MVCC) for no information gain, since stale_days_for() is always
+        # well above this throttle window.
+        # No code after this re-reads last_seen_at off an in-memory Job for
+        # these ids, so skip ORM session sync (also avoids the datetime
+        # comparison above going through SQLAlchemy's Python-side evaluator).
         db.execute(
-            update(Job).where(Job.id.in_(seen_ids)).values(last_seen_at=now)
-            .execution_options(synchronize_session="evaluate")
+            update(Job)
+            .where(Job.id.in_(seen_ids), Job.last_seen_at <= now - _LAST_SEEN_TOUCH_THROTTLE)
+            .values(last_seen_at=now)
+            .execution_options(synchronize_session=False)
         )
 
     inserted: list[tuple[Job, NormalizedJob]] = []
@@ -265,10 +325,24 @@ def run_ingestion(
     source.last_attempted_at = now
     db.commit()
 
+    def _on_progress(count: int, note: Optional[str] = None) -> None:
+        # Best-effort: a progress-commit failure must never fail the whole
+        # run just because the admin UI couldn't get a live number. ``note``
+        # covers progress that doesn't move the count, e.g. a slow per-job
+        # description fetch after every job has already been discovered.
+        try:
+            run.records_fetched = count
+            if note:
+                run.notes = note[:4000]
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Failed to persist live progress for run %s", run.id)
+
     try:
         connector = get_connector(source.provider)
         cfg = connector.validate_config(source.configuration or {})
-        fetched = connector.fetch_result(cfg, client=client)
+        fetched = connector.fetch_result(cfg, client=client, on_progress=_on_progress)
         raw_jobs = fetched.records
     except (ConnectorConfigError, ConnectorFetchError) as exc:
         return _finish(db, source, run, "failed", counts, 0, 0, [str(exc)], now)
@@ -373,15 +447,21 @@ def purge_old_records(db: Session, now: Optional[datetime] = None) -> dict[str, 
     now = now or utcnow()
     job_cutoff = now - timedelta(days=config.JOB_RETENTION_DAYS)
     saved = select(SavedJob.job_id)
+    purge_condition = (
+        Job.status != "active",
+        Job.status_changed_at.is_not(None),
+        Job.status_changed_at < job_cutoff,
+        Job.id.not_in(saved),
+    )
+    # Delete each job's R2 object before the row disappears, so storage never
+    # accumulates orphans for jobs Postgres no longer knows about.
+    r2_keys = list(db.scalars(
+        select(Job.description_html_r2_key).where(*purge_condition, Job.description_html_r2_key.is_not(None))
+    ))
+    for key in r2_keys:
+        storage.delete_job_description_html(key)
     jobs_deleted = db.execute(
-        delete(Job)
-        .where(
-            Job.status != "active",
-            Job.status_changed_at.is_not(None),
-            Job.status_changed_at < job_cutoff,
-            Job.id.not_in(saved),
-        )
-        .execution_options(synchronize_session=False)
+        delete(Job).where(*purge_condition).execution_options(synchronize_session=False)
     ).rowcount or 0
     run_cutoff = now - timedelta(days=config.INGESTION_RUN_RETENTION_DAYS)
     runs_deleted = db.execute(
@@ -394,7 +474,8 @@ def purge_old_records(db: Session, now: Optional[datetime] = None) -> dict[str, 
 
 
 def create_source(
-    db: Session, *, name: str, provider: str, configuration: dict[str, Any], is_enabled: bool = True
+    db: Session, *, name: str, provider: str, configuration: dict[str, Any], is_enabled: bool = True,
+    crawl_interval_minutes: Optional[int] = None,
 ) -> JobSource:
     connector = get_connector(provider)
     cfg = connector.validate_config(configuration or {})
@@ -405,6 +486,7 @@ def create_source(
         base_url=connector.endpoint(cfg),
         configuration=cfg,
         is_enabled=is_enabled,
+        crawl_interval_minutes=crawl_interval_minutes,
     )
     db.add(source)
     db.commit()
@@ -412,5 +494,73 @@ def create_source(
     return source
 
 
+def delete_source(db: Session, source: JobSource) -> None:
+    """Delete a source and every job it owns (DB cascades the rest).
+
+    R2 description objects are cleaned up first - a cascade delete at the DB
+    level would otherwise leave them orphaned in object storage forever.
+    """
+    r2_keys = list(db.scalars(
+        select(Job.description_html_r2_key)
+        .where(Job.source_id == source.id, Job.description_html_r2_key.is_not(None))
+    ))
+    for key in r2_keys:
+        storage.delete_job_description_html(key)
+    db.delete(source)
+    db.commit()
+
+
+def delete_job(db: Session, job: Job) -> None:
+    """Delete a single job (its R2 description object, if any, first)."""
+    storage.delete_job_description_html(job.description_html_r2_key)
+    db.delete(job)
+    db.commit()
+
+
+def set_jobs_hidden_for_source(db: Session, source_id: uuid.UUID, hidden: bool) -> int:
+    """Bulk hide/unhide every job belonging to one source. Returns rows affected."""
+    result = db.execute(
+        update(Job).where(Job.source_id == source_id).values(is_hidden=hidden)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return result.rowcount or 0
+
+
 def enabled_sources(db: Session) -> Iterable[JobSource]:
     return list(db.scalars(select(JobSource).where(JobSource.is_enabled.is_(True)).order_by(JobSource.name)))
+
+
+# --- Per-source scheduling --------------------------------------------------
+# A source's own `crawl_interval_minutes` overrides the scheduler's global
+# default; `next_run_at` is the single source of truth for when it is due,
+# advanced after every run (scheduled or manually triggered) so a manual
+# "scrape now" doesn't get immediately re-run by the next scheduler tick.
+
+def crawl_interval_for_source(source: JobSource, default_minutes: int) -> timedelta:
+    minutes = source.crawl_interval_minutes or default_minutes
+    return timedelta(minutes=max(5, minutes))
+
+
+def advance_schedule(
+    db: Session, source: JobSource, default_interval_minutes: int, now: Optional[datetime] = None
+) -> None:
+    now = now or utcnow()
+    source.next_run_at = now + crawl_interval_for_source(source, default_interval_minutes)
+    db.commit()
+
+
+def due_sources(
+    db: Session, *, default_interval_minutes: int, now: Optional[datetime] = None
+) -> list[JobSource]:
+    """Enabled sources whose next_run_at has arrived (or never run), overdue first."""
+    now = now or utcnow()
+    stmt = (
+        select(JobSource)
+        .where(
+            JobSource.is_enabled.is_(True),
+            or_(JobSource.next_run_at.is_(None), JobSource.next_run_at <= now),
+        )
+        .order_by(JobSource.next_run_at.is_not(None), JobSource.next_run_at, JobSource.name)
+    )
+    return list(db.scalars(stmt))

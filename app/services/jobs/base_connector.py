@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -145,9 +145,23 @@ class JobSourceConnector(ABC):
     returns_complete_listing: bool = True
 
     def fetch_result(
-        self, config: dict[str, Any], *, client: Optional[httpx.Client] = None
+        self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
+        on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
     ) -> "FetchResult":
-        """Fetch plus metadata. Connectors with partial results override this."""
+        """Fetch plus metadata. Connectors with partial results override this.
+
+        ``on_progress``, when given, is called with the running count of raw
+        records fetched so far plus an optional short status string -
+        connectors that page through results, or that fetch per-job detail
+        afterwards (e.g. the RezJd aggregator), call it along the way so the
+        admin UI can show live-updating progress during a long-running scrape
+        instead of looking stuck. The count should never exceed the final
+        number of records returned; the status string (e.g. "fetching full
+        descriptions: 42/719") carries progress that doesn't change the
+        count, such as a slow per-job enrichment pass after discovery is
+        already complete. Connectors that fetch everything in one request
+        (most of them) simply ignore it.
+        """
         return FetchResult(self.fetch_jobs(config, client=client), self.returns_complete_listing, [], {})
 
 

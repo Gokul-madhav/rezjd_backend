@@ -1,0 +1,620 @@
+"""HiringCafe aggregator connector.
+
+HiringCafe (https://hiringcafe.com) aggregates postings from many employer
+ATS boards behind Cloudflare's bot challenge. Unlike the other connectors in
+this package, it is not an authorized/official API - the project's general
+policy (see source_registry.py) is to avoid sources that actively block
+automated collection. This connector exists as a deliberate, accepted
+exception for this project; keep that in mind before enabling it broadly.
+
+Endpoint: https://hiringcafe.com/classic (Next.js; the full page payload is
+embedded as JSON in a `__NEXT_DATA__` script tag rather than a documented
+API). Cloudflare is bypassed with curl_cffi's browser TLS/HTTP2
+impersonation - no headless browser required, but fragile to Cloudflare
+policy changes.
+
+Configuration (``job_sources.configuration``):
+    url            optional  a full hiringcafe.com/classic search URL (e.g.
+                              copied from your browser's address bar, with
+                              its own searchState). When set, this is used
+                              exactly as given instead of being built from
+                              search_query/days/worldwide below, and
+                              max_pages/days both default to "no limit"
+                              (0) unless explicitly set too - pasting a link
+                              means "scrape exactly what this search shows,
+                              to the end", not a truncated sample.
+    search_query   optional  free-text query (e.g. "data analyst"); ignored
+                              when url is set
+    days           optional  only jobs posted in the last N days (default 7,
+                              or 0/all-time when url is set); 0 = all time;
+                              ignored when minutes is set
+    minutes        optional  only jobs posted in the last N minutes (1-10080,
+                              i.e. up to 7 days) - for a tighter window than
+                              days allows (e.g. 30/60/120/360 minutes).
+                              HiringCafe's own search can't filter below a
+                              day, so this still requests at least its
+                              smallest ("last 1 day") bucket and then filters
+                              each job's posted time locally to the exact
+                              window - takes priority over days when both
+                              are set
+    worldwide      optional  bool, default true (HiringCafe otherwise
+                              geo-locates results to the scraper's own IP);
+                              ignored when url is set
+    max_pages      optional  pages to scan per run, 40 jobs/page (default
+                              from HIRINGCAFE_DEFAULT_MAX_PAGES, or 0/no
+                              limit when url is set); 0 = scrape to the last
+                              page (still bounded by
+                              JOB_INGESTION_MAX_JOBS_PER_SOURCE)
+    fetch_details  optional  bool, default true - fetch full descriptions
+                              via HiringCafe's lightweight description API
+    stale_days     optional  override the expiry threshold
+"""
+from __future__ import annotations
+
+import itertools
+import json
+import logging
+import random
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Optional
+from urllib.parse import quote, urlparse, urlunparse, parse_qs, urlencode
+
+import httpx
+
+from app import config as app_config
+from app.services.jobs.base_connector import (
+    ConnectorConfigError,
+    ConnectorFetchError,
+    FetchResult,
+    InvalidJobRecord,
+    JobSourceConnector,
+    NormalizedJob,
+    enrich_from_description,
+    html_fields,
+)
+from app.services.jobs.normalization import (
+    clean_text,
+    country_from_code,
+    normalize_currency,
+    normalize_employment_type,
+    normalize_workplace_type,
+    parse_datetime,
+    safe_url,
+    to_decimal,
+)
+
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://hiringcafe.com"
+CLASSIC_URL = f"{BASE_URL}/classic"
+NEXT_DATA_RE = re.compile(
+    r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.DOTALL
+)
+JOB_LINK_RE = re.compile(r'href="(/job/[^"#?]+)"')
+IMPERSONATIONS = ["chrome", "chrome120", "safari17_0", "chrome124"]
+
+# HiringCafe's fixed recency buckets: (searchState value, window in days).
+_RECENCY_BUCKETS: list[tuple[int, int]] = [
+    (2, 1), (4, 3), (14, 7), (21, 14), (29, 21), (61, 30), (91, 60),
+    (121, 90), (151, 120), (181, 150), (211, 180), (750, 365),
+]
+
+_SENIORITY_MAP = {
+    "internship level": "intern", "entry level": "junior", "associate level": "junior",
+    "mid level": "mid", "senior level": "senior", "manager level": "lead",
+    "director level": "director", "executive level": "executive",
+}
+
+
+def _safe_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _map_recent_days(days: int) -> int:
+    if days <= 0:
+        return -1
+    for value, window in _RECENCY_BUCKETS:
+        if days <= window:
+            return value
+    return -1
+
+
+class _CloudflareChallenge(RuntimeError):
+    pass
+
+
+class HiringCafeConnector(JobSourceConnector):
+    provider = "hiringcafe"
+    source_type = "aggregator"
+    returns_complete_listing = True
+
+    # Class-level (not per-call) so every caller - the scheduler and any
+    # concurrent admin-triggered run - shares one cooldown clock. A 429 from
+    # one source should throttle every other hiringcafe fetch too, instead
+    # of each one independently retrying into the same rate limit.
+    _cooldown_lock = threading.Lock()
+    _cooldown_until = 0.0
+
+    @property
+    def default_stale_days(self) -> int:  # type: ignore[override]
+        return app_config.JOB_STALE_DAYS_HIRINGCAFE
+
+    def _wait_cooldown(self) -> None:
+        while True:
+            with HiringCafeConnector._cooldown_lock:
+                remaining = HiringCafeConnector._cooldown_until - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 2.0))
+
+    def _set_cooldown(self, seconds: float) -> None:
+        with HiringCafeConnector._cooldown_lock:
+            HiringCafeConnector._cooldown_until = max(
+                HiringCafeConnector._cooldown_until, time.monotonic() + max(0.0, seconds)
+            )
+
+    # -- Config ---------------------------------------------------------
+
+    @staticmethod
+    def _clean_pasted_url(raw: str) -> str:
+        """Validate a pasted hiringcafe.com link and strip any page= param."""
+        text = str(raw).strip()
+        try:
+            parsed = urlparse(text)
+        except ValueError as exc:
+            raise ConnectorConfigError("url is not a valid URL.") from exc
+        host = parsed.netloc.lower()
+        if parsed.scheme != "https" or not (host == "hiringcafe.com" or host.endswith(".hiringcafe.com")):
+            raise ConnectorConfigError("url must be a https://hiringcafe.com link.")
+        query = parse_qs(parsed.query)
+        query.pop("page", None)
+        new_query = urlencode({k: v[0] for k, v in query.items()})
+        return urlunparse(parsed._replace(query=new_query))
+
+    def validate_config(self, config: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(config, dict):
+            raise ConnectorConfigError("Configuration must be an object.")
+        cleaned: dict[str, Any] = {}
+
+        pasted_url = config.get("url")
+        if pasted_url:
+            cleaned["url"] = self._clean_pasted_url(pasted_url)
+        else:
+            query = clean_text(config.get("search_query"), 200)
+            if query:
+                cleaned["search_query"] = query
+            cleaned["worldwide"] = bool(config.get("worldwide", True))
+
+        minutes = config.get("minutes")
+        if minutes is not None:
+            try:
+                minutes = int(minutes)
+            except (TypeError, ValueError) as exc:
+                raise ConnectorConfigError("minutes must be an integer.") from exc
+            if not 1 <= minutes <= 10080:
+                raise ConnectorConfigError("minutes must be between 1 and 10080 (7 days).")
+            cleaned["minutes"] = minutes
+
+        # A pasted link means "scrape exactly what this search shows, to the
+        # end" - default days/max_pages to "no extra limit" unless the admin
+        # explicitly set them too (layering an additional local cutoff).
+        has_url = "url" in cleaned
+        if "days" in config:
+            days = config["days"]
+        elif has_url:
+            days = 0
+        elif minutes is not None:
+            # HiringCafe's own search bucket can't go below a day - request
+            # the smallest one that still covers the window (the minute cutoff
+            # below does the real, precise filtering).
+            days = max(1, -(-minutes // 1440))
+        else:
+            days = 7
+        try:
+            days = int(days)
+        except (TypeError, ValueError) as exc:
+            raise ConnectorConfigError("days must be an integer.") from exc
+        if not 0 <= days <= 1095:
+            raise ConnectorConfigError("days must be between 0 (all time) and 1095.")
+        cleaned["days"] = days
+
+        max_pages = config.get("max_pages", 0 if has_url else app_config.HIRINGCAFE_DEFAULT_MAX_PAGES)
+        try:
+            max_pages = int(max_pages)
+        except (TypeError, ValueError) as exc:
+            raise ConnectorConfigError("max_pages must be an integer.") from exc
+        if not 0 <= max_pages <= 1000:
+            raise ConnectorConfigError("max_pages must be between 0 (no limit) and 1000.")
+        cleaned["max_pages"] = max_pages
+
+        cleaned["fetch_details"] = bool(config.get("fetch_details", True))
+        if config.get("stale_days") is not None:
+            try:
+                stale_days = int(config["stale_days"])
+            except (TypeError, ValueError) as exc:
+                raise ConnectorConfigError("stale_days must be an integer.") from exc
+            if not 1 <= stale_days <= 365:
+                raise ConnectorConfigError("stale_days must be between 1 and 365.")
+            cleaned["stale_days"] = stale_days
+        return cleaned
+
+    def _search_state(self, config: dict[str, Any]) -> dict[str, Any]:
+        state: dict[str, Any] = {}
+        if config.get("search_query"):
+            # HiringCafe's live site filters on `searchQuery`; a key named
+            # `jobTitleQuery` looks plausible but is silently ignored.
+            state["searchQuery"] = config["search_query"]
+        bucket = _map_recent_days(config.get("days", 7))
+        if bucket != -1:
+            state["dateFetchedPastNDays"] = bucket
+        if config.get("worldwide", True):
+            # Without this, HiringCafe geo-locates results to the server's IP.
+            state["defaultToUserLocation"] = False
+        return state
+
+    def endpoint(self, config: dict[str, Any]) -> str:
+        if config.get("url"):
+            return config["url"]
+        state = self._search_state(config)
+        if not state:
+            return CLASSIC_URL
+        encoded = quote(json.dumps(state, separators=(",", ":"), ensure_ascii=False), safe="")
+        return f"{CLASSIC_URL}?searchState={encoded}"
+
+    # -- HTTP (Cloudflare-safe) ------------------------------------------
+
+    def _new_session(self, attempt: int):
+        from curl_cffi import requests as curl_requests
+
+        target = IMPERSONATIONS[attempt % len(IMPERSONATIONS)]
+        try:
+            session = curl_requests.Session(impersonate=target)
+        except Exception:
+            session = curl_requests.Session(impersonate="chrome")
+        session.headers.update({
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cache-Control": "no-cache",
+            "Referer": f"{BASE_URL}/",
+        })
+        return session
+
+    def _get(self, url: str, *, json_response: bool = False) -> Any:
+        try:
+            from curl_cffi import requests as curl_requests  # noqa: F401
+        except ImportError as exc:
+            raise ConnectorFetchError(
+                "curl_cffi is required for the RezJd aggregator connector "
+                "(pip install curl_cffi)."
+            ) from exc
+
+        attempts = app_config.HIRINGCAFE_MAX_RETRIES
+        last_error = "unknown error"
+        for attempt in range(1, attempts + 1):
+            # Any recent 429 (from this call or a concurrent one) is waited
+            # out before trying again, instead of retrying blindly into an
+            # active rate limit.
+            self._wait_cooldown()
+            if attempt > 1:
+                time.sleep(min(20.0, 1.5 * (2 ** (attempt - 2))))
+            else:
+                time.sleep(app_config.HIRINGCAFE_REQUEST_DELAY_SECONDS)
+            session = self._new_session(attempt - 1)
+            try:
+                response = session.get(url, timeout=app_config.HIRINGCAFE_TIMEOUT_SECONDS)
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                continue
+            status = int(response.status_code)
+            text = response.text or ""
+            if status == 200:
+                if json_response:
+                    try:
+                        payload = response.json()
+                    except Exception:
+                        payload = None
+                    if isinstance(payload, dict):
+                        return payload
+                elif "__NEXT_DATA__" in text:
+                    return text
+            last_error = f"HTTP {status}"
+            head = text[:3000].lower()
+            if status == 429:
+                retry_after = 0.0
+                try:
+                    retry_after = float(response.headers.get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    retry_after = 0.0
+                cooldown = max(30.0, retry_after) + random.uniform(0, 5.0)
+                self._set_cooldown(cooldown)
+                logger.warning("Rate limited (429) on attempt %d/%d - cooling down %.0fs", attempt, attempts, cooldown)
+                continue
+            if status not in (403, 503) and "just a moment" not in head and "cf-chl" not in head:
+                raise ConnectorFetchError(f"RezJd aggregator request failed: {last_error}")
+        raise ConnectorFetchError(f"RezJd aggregator request failed after {attempts} attempts ({last_error}).")
+
+    @staticmethod
+    def _next_data(html: str) -> dict[str, Any]:
+        match = NEXT_DATA_RE.search(html)
+        if not match:
+            raise ConnectorFetchError("Could not find __NEXT_DATA__ in the RezJd aggregator page.")
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise ConnectorFetchError(f"Invalid __NEXT_DATA__ JSON: {exc}") from exc
+
+    @staticmethod
+    def _display_hits(html: str, page_props: dict[str, Any]) -> list[dict[str, Any]]:
+        hits = page_props.get("ssrHits") or []
+        if not isinstance(hits, list):
+            return []
+        page_size = int(page_props.get("ssrPageSize") or 0)
+        by_requisition = {
+            str(h.get("requisition_id")): h for h in hits
+            if isinstance(h, dict) and h.get("requisition_id")
+        }
+        displayed: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for match in JOB_LINK_RE.finditer(html):
+            requisition_id = match.group(1).rstrip("/").rsplit("-", 1)[-1]
+            if requisition_id in seen:
+                continue
+            seen.add(requisition_id)
+            displayed.append(by_requisition.get(requisition_id) or {"requisition_id": requisition_id})
+            if page_size and len(displayed) >= page_size:
+                break
+        return displayed or [h for h in hits if isinstance(h, dict)]
+
+    def _fetch_description(self, hit: dict[str, Any]) -> Optional[dict[str, Any]]:
+        object_id = hit.get("objectID") or hit.get("id")
+        if not object_id:
+            return None
+        url = f"{BASE_URL}/api/job-description?id={quote(str(object_id), safe='')}"
+        try:
+            payload = self._get(url, json_response=True)
+        except ConnectorFetchError:
+            return None
+        job = payload.get("job") if isinstance(payload, dict) else None
+        return job if isinstance(job, dict) else None
+
+    # -- Fetch ------------------------------------------------------------
+
+    @staticmethod
+    def _assumed_sorted_by_date(config: dict[str, Any]) -> bool:
+        """True only when the feed is the plain, unfiltered "Latest jobs"
+        list - verified newest-first. A text search (`searchQuery`, set
+        directly or embedded in a pasted url) ranks by relevance instead, so
+        an older job can legitimately appear before many newer, more
+        relevant ones; treating the first old hit as "end of the window" in
+        that case would truncate the scan after just a handful of jobs.
+        """
+        if config.get("search_query"):
+            return False
+        url = config.get("url")
+        if url:
+            try:
+                raw = parse_qs(urlparse(url).query).get("searchState", [None])[0]
+                state = json.loads(raw) if raw else {}
+            except (ValueError, json.JSONDecodeError):
+                return False  # unknown shape - don't risk assuming sorted
+            if isinstance(state, dict) and state.get("searchQuery"):
+                return False
+        return True
+
+    def _fetch_jobs_with_notes(
+        self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
+        on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Core fetch, returning (results, admin-visible notes).
+
+        Uses only local state (no ``self`` mutation) since this connector is
+        a shared singleton that may run concurrently for multiple sources.
+        ``on_progress``, if given, is called after every page with the
+        running hit count - so an admin watching a long "scrape to the last
+        page" run sees the count climb in near-real-time instead of staring
+        at zero until it finishes. With ``fetch_details`` on, discovery can
+        actually be the quick part - fetching each job's full description is
+        one extra HTTP request per job, so for hundreds of hits it's often
+        the slower phase. The count stays fixed at the final discovered total
+        through that phase (nothing new is being discovered, so bumping it
+        further would just have to drop back down at the end); the status
+        string carries the "still working" signal instead, e.g.
+        "fetching full descriptions: 42/719".
+        """
+        max_pages = config.get("max_pages", app_config.HIRINGCAFE_DEFAULT_MAX_PAGES)
+        minutes = config.get("minutes")
+        days = config.get("days", 7)
+        if minutes:
+            cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        elif days and days > 0:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        else:
+            cutoff = None
+        sorted_by_date = self._assumed_sorted_by_date(config)
+        base_url = self.endpoint(config)
+        separator = "&" if "?" in base_url else "?"
+        results: list[dict[str, Any]] = []
+        page_urls: list[str] = []
+        # Even the "newest-first" default feed isn't strictly chronological -
+        # sponsored/featured listings can appear out of order within a page.
+        # One isolated old hit shouldn't end the whole scan (it did, before
+        # this fix, silently undercounting any run that had the bad luck of
+        # meeting one early); only a real run of consecutive old hits means
+        # the window has genuinely ended. Counted across pages, not reset per
+        # page, since a stale run can straddle a page boundary too.
+        STALE_STREAK_LIMIT = 20
+        consecutive_old = 0
+        # 0 = no page limit - scrape to the last page, bounded only by
+        # JOB_INGESTION_MAX_JOBS_PER_SOURCE and the recency cutoff below.
+        page_range = itertools.count() if max_pages == 0 else range(max_pages)
+        for page in page_range:
+            page_url = f"{base_url}{separator}page={page}"
+            page_urls.append(page_url)
+            html = self._get(page_url)
+            data = self._next_data(html)
+            page_props = (data.get("props") or {}).get("pageProps") or {}
+            hits = self._display_hits(html, page_props)
+            if not hits:
+                break
+
+            boundary_reached = False
+            for hit in hits:
+                posted = parse_datetime((hit.get("v5_processed_job_data") or {}).get("estimated_publish_date"))
+                too_old = cutoff is not None and posted is not None and posted < cutoff
+                if too_old:
+                    if sorted_by_date:
+                        consecutive_old += 1
+                        if consecutive_old >= STALE_STREAK_LIMIT:
+                            # A real run of old hits, not just one out-of-order
+                            # listing - the window has genuinely ended.
+                            boundary_reached = True
+                            break
+                        continue
+                    # Relevance-sorted results: this one hit is outside the
+                    # window, but later hits on this page (or later pages)
+                    # may still be both relevant and recent - skip, don't stop.
+                    continue
+                consecutive_old = 0
+                results.append(hit)
+                if len(results) >= app_config.JOB_INGESTION_MAX_JOBS_PER_SOURCE:
+                    boundary_reached = True
+                    break
+
+            if on_progress is not None:
+                on_progress(len(results), None)
+
+            is_last = bool(page_props.get("ssrIsLastPage"))
+            if boundary_reached or is_last:
+                break
+
+        if config.get("fetch_details", True):
+            total = len(results)
+            for index, hit in enumerate(results):
+                detail = self._fetch_description(hit)
+                if detail:
+                    for key, value in detail.items():
+                        if isinstance(value, dict) and isinstance(hit.get(key), dict):
+                            hit[key] = {**hit[key], **value}
+                        else:
+                            hit[key] = value
+                if on_progress is not None:
+                    on_progress(total, f"Fetching full descriptions: {index + 1}/{total}")
+
+        notes = [f"Search URL: {base_url}"]
+        if len(page_urls) > 1:
+            notes.append(
+                f"Scanned {len(page_urls)} page(s), e.g. {page_urls[0]} ... {page_urls[-1]}"
+            )
+        else:
+            notes.append(f"Scanned 1 page: {page_urls[0]}" if page_urls else "No pages scanned.")
+        if cutoff is not None:
+            window = f"last {minutes} minute(s)" if minutes else f"last {days} day(s)"
+            notes.append(
+                f"Recency: {window}, assumed newest-first, stopped after {STALE_STREAK_LIMIT} consecutive older jobs."
+                if sorted_by_date else
+                f"Recency: {window}, relevance-sorted results, filtered per-job instead of stopping early."
+            )
+        return results, notes
+
+    def fetch_jobs(
+        self, config: dict[str, Any], *, client: Optional[httpx.Client] = None
+    ) -> list[dict[str, Any]]:
+        results, _ = self._fetch_jobs_with_notes(config, client=client)
+        return results
+
+    def fetch_result(
+        self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
+        on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
+    ) -> FetchResult:
+        results, notes = self._fetch_jobs_with_notes(config, client=client, on_progress=on_progress)
+        return FetchResult(results, self.returns_complete_listing, notes, {})
+
+    # -- Normalize ----------------------------------------------------------
+
+    def normalize_job(self, raw: dict[str, Any], config: dict[str, Any]) -> NormalizedJob:
+        requisition_id = raw.get("requisition_id")
+        if not requisition_id:
+            raise InvalidJobRecord("RezJd aggregator hit without requisition_id.")
+        job_info = raw.get("job_information") or {}
+        v5 = raw.get("v5_processed_job_data") or {}
+        company_data = raw.get("enriched_company_data") or {}
+        attributed = raw.get("attributed_org") or {}
+
+        title = clean_text(job_info.get("title") or job_info.get("job_title_raw"), 300)
+        company = clean_text(v5.get("company_name") or attributed.get("name"), 200)
+        apply_url = safe_url(raw.get("apply_url"))
+        if not title or not company or not apply_url:
+            raise InvalidJobRecord("RezJd aggregator hit missing title, company or apply_url.")
+
+        description, description_text = html_fields(job_info.get("description"))
+
+        countries = v5.get("workplace_countries") or []
+        cities = v5.get("workplace_cities") or []
+        country = country_from_code(countries[0]) if countries else None
+        city = clean_text(cities[0], 120) if cities else None
+        location = clean_text(v5.get("formatted_workplace_location"), 300)
+        workplace_raw = v5.get("workplace_type")
+
+        commitment = v5.get("commitment") or []
+        employment_raw = commitment[0] if commitment else None
+
+        salary_min, salary_max, currency, period = self._compensation(v5)
+
+        seniority_raw = clean_text(v5.get("seniority_level"), 30)
+        seniority = _SENIORITY_MAP.get((seniority_raw or "").lower())
+
+        tools = v5.get("technical_tools") or []
+        required_skills = [clean_text(t, 100) for t in tools if clean_text(t, 100)]
+
+        job = NormalizedJob(
+            external_id=str(requisition_id),
+            title=title,
+            company_name=company,
+            company_website=safe_url(
+                company_data.get("homepage_uri") or attributed.get("website")
+            ),
+            application_url=apply_url,
+            description=description,
+            description_text=description_text,
+            employment_type=normalize_employment_type(employment_raw),
+            employment_type_raw=clean_text(employment_raw, 200),
+            workplace_type=normalize_workplace_type(workplace_raw, location),
+            location=location,
+            city=city,
+            country=country,
+            salary_min=salary_min,
+            salary_max=salary_max,
+            salary_currency=currency,
+            salary_period=period,
+            experience_min_years=_safe_int(v5.get("min_industry_and_role_yoe")),
+            seniority_level=seniority,
+            department=clean_text(v5.get("job_category"), 200),
+            required_skills=required_skills,
+            posted_at=parse_datetime(v5.get("estimated_publish_date")),
+            last_updated_at=parse_datetime(v5.get("estimated_publish_date")),
+        )
+        return enrich_from_description(job).finalize()
+
+    @staticmethod
+    def _compensation(
+        v5: dict[str, Any],
+    ) -> tuple[Optional[Any], Optional[Any], Optional[str], Optional[str]]:
+        currency = normalize_currency(v5.get("listed_compensation_currency"))
+        period_raw = v5.get("listed_compensation_frequency")
+        for frequency in ("yearly", "monthly", "bi_weekly", "weekly", "daily", "hourly"):
+            low = v5.get(f"{frequency}_min_compensation")
+            high = v5.get(f"{frequency}_max_compensation")
+            if low is not None or high is not None:
+                period_map = {
+                    "yearly": "year", "monthly": "month", "bi_weekly": "week",
+                    "weekly": "week", "daily": "day", "hourly": "hour",
+                }
+                return to_decimal(low), to_decimal(high), currency, period_map.get(frequency)
+        return None, None, None, None

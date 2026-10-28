@@ -171,7 +171,7 @@ def recommend(
 
     stmt = (
         select(Job).options(defer(Job.description), selectinload(Job.source))
-        .where(Job.status == "active")
+        .where(Job.status == "active", Job.is_hidden.is_(False))
         .order_by(Job.posted_at.desc().nulls_last(), Job.first_seen_at.desc())
         .limit(config.JOB_RECOMMEND_CANDIDATES)
     )
@@ -236,7 +236,9 @@ def create_job_alerts(db: Session, job_ids: list[uuid.UUID]) -> int:
     ))
     if not prefs_rows:
         return 0
-    jobs = list(db.scalars(select(Job).where(Job.id.in_(job_ids[:500]), Job.status == "active")))
+    jobs = list(db.scalars(
+        select(Job).where(Job.id.in_(job_ids[:500]), Job.status == "active", Job.is_hidden.is_(False))
+    ))
     created = 0
     for prefs in prefs_rows:
         user = db.get(User, prefs.user_id)

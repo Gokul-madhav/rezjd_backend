@@ -218,12 +218,15 @@ class JobSourceCreate(BaseModel):
     provider: str = Field(..., min_length=1, max_length=50)
     configuration: dict[str, Any] = Field(default_factory=dict)
     is_enabled: bool = True
+    # None = use the scheduler's global default interval.
+    crawl_interval_minutes: Optional[int] = Field(default=None, ge=5, le=10080)
 
 
 class JobSourceUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     configuration: Optional[dict[str, Any]] = None
     is_enabled: Optional[bool] = None
+    crawl_interval_minutes: Optional[int] = Field(default=None, ge=5, le=10080)
 
 
 class JobSourceOut(ORM):
@@ -241,7 +244,36 @@ class JobSourceOut(ORM):
     updated_at: datetime
     active_jobs: int = 0
     total_jobs: int = 0
+    hidden_jobs: int = 0
     stale_days: Optional[int] = None
+    crawl_interval_minutes: Optional[int] = None
+    next_run_at: Optional[datetime] = None
+
+
+class AdminJobOut(ORM):
+    id: UUID
+    source_id: UUID
+    source_name: Optional[str] = None
+    title: str
+    company_name: str
+    application_url: str
+    location: Optional[str] = None
+    status: str
+    is_hidden: bool
+    posted_at: Optional[datetime] = None
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+
+class AdminJobListResponse(BaseModel):
+    items: list[AdminJobOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class JobVisibilityUpdate(BaseModel):
+    is_hidden: bool
 
 
 class IngestionRunOut(ORM):
@@ -261,6 +293,19 @@ class IngestionRunOut(ORM):
     error_count: int
     error_summary: Optional[str] = None
     notes: Optional[str] = None
+
+
+class SchedulerSettingsOut(ORM):
+    enabled: bool
+    interval_minutes: int
+    last_run_at: Optional[datetime] = None
+    last_run_status: Optional[str] = None
+    last_run_summary: Optional[str] = None
+
+
+class SchedulerSettingsUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    interval_minutes: Optional[int] = Field(default=None, ge=5, le=10080)
 
 
 class CareerSitePreviewRequest(BaseModel):

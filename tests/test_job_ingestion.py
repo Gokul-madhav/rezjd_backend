@@ -15,6 +15,7 @@ from app.services.jobs.ingestion_service import (
     IngestionInProgress,
     create_source,
     expire_stale_jobs,
+    mark_orphaned_runs_failed,
     purge_old_records,
     run_ingestion,
     start_run,
@@ -232,3 +233,51 @@ def test_unexpected_connector_exception_is_recorded(db_session, gh_source, monke
     monkeypatch.setattr(greenhouse_connector.GreenhouseConnector, "fetch_jobs", boom)
     run = run_ingestion(db_session, gh_source, now=NOW)
     assert run.status == "failed" and "KeyError" in run.error_summary
+
+
+def test_run_ingestion_commits_live_progress_during_fetch(db_session, sql_engine, gh_source, monkeypatch):
+    """The admin UI polls ``records_fetched`` while a run is still "running" -
+    on_progress must commit durably mid-fetch, not just mutate in memory and
+    rely on the final write at the end of run_ingestion."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services.jobs import greenhouse_connector
+    from app.services.jobs.base_connector import FetchResult
+
+    reader = sessionmaker(bind=sql_engine, autoflush=False, expire_on_commit=False)()
+    seen: list[int] = []
+
+    def fake_fetch_result(self, cfg, *, client=None, on_progress=None):
+        on_progress(1)
+        run = reader.scalar(select(JobIngestionRun).where(JobIngestionRun.source_id == gh_source.id))
+        seen.append(run.records_fetched)
+        on_progress(2)
+        reader.expire_all()
+        run = reader.scalar(select(JobIngestionRun).where(JobIngestionRun.source_id == gh_source.id))
+        seen.append(run.records_fetched)
+        return FetchResult([], True, [], {})
+
+    monkeypatch.setattr(greenhouse_connector.GreenhouseConnector, "fetch_result", fake_fetch_result)
+    try:
+        run = run_ingestion(db_session, gh_source, now=NOW)
+    finally:
+        reader.close()
+
+    assert seen == [1, 2]
+    assert run.status == "succeeded"
+
+
+def test_mark_orphaned_runs_failed(db_session, gh_source):
+    stuck = start_run(db_session, gh_source, "admin")
+    assert stuck.status == "running"
+
+    affected = mark_orphaned_runs_failed(db_session)
+
+    assert affected == 1
+    db_session.refresh(stuck)
+    assert stuck.status == "failed"
+    assert stuck.completed_at is not None
+    assert "restart" in stuck.error_summary
+
+    # A fresh run can now start immediately - the stale guard is cleared.
+    start_run(db_session, gh_source, "admin")

@@ -222,6 +222,24 @@ JOB_STALE_DAYS_DEFAULT = _env_int("JOB_STALE_DAYS_DEFAULT", 30, minimum=1, maxim
 JOB_STALE_DAYS_GREENHOUSE = _env_int("JOB_STALE_DAYS_GREENHOUSE", 3, minimum=1, maximum=365)
 JOB_STALE_DAYS_LEVER = _env_int("JOB_STALE_DAYS_LEVER", 3, minimum=1, maximum=365)
 JOB_STALE_DAYS_CAREER_SITE = _env_int("JOB_STALE_DAYS_CAREER_SITE", 7, minimum=1, maximum=365)
+JOB_STALE_DAYS_HIRINGCAFE = _env_int("JOB_STALE_DAYS_HIRINGCAFE", 3, minimum=1, maximum=365)
+
+# HiringCafe connector: public listing pages, no auth, but behind Cloudflare -
+# requires curl_cffi browser-TLS impersonation (see hiringcafe_connector.py).
+# A source's own `configuration` can override max_pages/fetch_details per run.
+HIRINGCAFE_IMPERSONATE = _env("HIRINGCAFE_IMPERSONATE", "chrome")
+HIRINGCAFE_REQUEST_DELAY_SECONDS = _env_float(
+    "HIRINGCAFE_REQUEST_DELAY_SECONDS", 0.5, minimum=0.0, maximum=10.0
+)
+HIRINGCAFE_TIMEOUT_SECONDS = _env_int("HIRINGCAFE_TIMEOUT_SECONDS", 40, minimum=5, maximum=120)
+HIRINGCAFE_MAX_RETRIES = _env_int("HIRINGCAFE_MAX_RETRIES", 5, minimum=1, maximum=10)
+HIRINGCAFE_DEFAULT_MAX_PAGES = _env_int("HIRINGCAFE_DEFAULT_MAX_PAGES", 10, minimum=1, maximum=100)
+
+# In-process scheduler (see app/services/scheduler.py). This only starts the
+# background tick loop; whether it actually runs ingestion is controlled by
+# the scheduler_settings row, editable from the admin panel.
+JOB_SCHEDULER_ENABLED = _env_bool("JOB_SCHEDULER_ENABLED", True)
+JOB_SCHEDULER_TICK_SECONDS = _env_int("JOB_SCHEDULER_TICK_SECONDS", 60, minimum=15, maximum=3600)
 # Company career-site collection (robots.txt-compliant, same-site only).
 CAREER_CRAWL_MAX_PAGES = _env_int("CAREER_CRAWL_MAX_PAGES", 25, minimum=1, maximum=50)
 CAREER_CRAWL_DELAY_SECONDS = _env_float("CAREER_CRAWL_DELAY_SECONDS", 1.0, minimum=0.0, maximum=10.0)
@@ -232,6 +250,26 @@ CAREER_BROWSER_MAX_PAGES = _env_int("CAREER_BROWSER_MAX_PAGES", 10, minimum=1, m
 # Expired/removed jobs older than this are deleted unless a user saved them.
 JOB_RETENTION_DAYS = _env_int("JOB_RETENTION_DAYS", 180, minimum=7, maximum=3650)
 INGESTION_RUN_RETENTION_DAYS = _env_int("INGESTION_RUN_RETENTION_DAYS", 90, minimum=7, maximum=3650)
+# A still-active job's last_seen_at is only re-touched if it is older than
+# this, instead of on every ingestion run - every run otherwise rewrites
+# every active row's tuple (Postgres MVCC bloat) for no information gain.
+JOB_LAST_SEEN_TOUCH_THROTTLE_HOURS = _env_int(
+    "JOB_LAST_SEEN_TOUCH_THROTTLE_HOURS", 6, minimum=1, maximum=168
+)
+
+# --- Object storage (Cloudflare R2) for job description HTML --------------
+# Large description HTML is kept out of Postgres to control storage cost at
+# ingestion scale; description_text (used for matching/search) always stays
+# in Postgres regardless. Leave these unset to disable R2 and fall back to
+# storing HTML directly in Postgres (see app.services.storage).
+R2_ACCOUNT_ID = _env("R2_ACCOUNT_ID")
+R2_ACCESS_KEY_ID = _env("R2_ACCESS_KEY_ID")
+R2_SECRET_ACCESS_KEY = _env("R2_SECRET_ACCESS_KEY")
+R2_BUCKET = _env("R2_BUCKET")
+# Optional override; derived from R2_ACCOUNT_ID otherwise.
+R2_ENDPOINT_URL = _env("R2_ENDPOINT_URL")
+R2_UPLOAD_TIMEOUT_SECONDS = _env_int("R2_UPLOAD_TIMEOUT_SECONDS", 10, minimum=1, maximum=60)
+R2_ENABLED = bool(R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY and R2_BUCKET and (R2_ACCOUNT_ID or R2_ENDPOINT_URL))
 
 JOB_MATCH_SKILL_WEIGHT = _env_float("JOB_MATCH_SKILL_WEIGHT", 0.40)
 JOB_MATCH_ROLE_WEIGHT = _env_float("JOB_MATCH_ROLE_WEIGHT", 0.20)

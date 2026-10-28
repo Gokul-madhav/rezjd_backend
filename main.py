@@ -39,6 +39,7 @@ from app.routers import (
     telemetry,
     upload,
 )
+from app.services import scheduler
 from app.services.db import StoreUnavailable
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,23 @@ configure_logging()
 async def lifespan(app: FastAPI):
     config.validate_startup_config()
     logger.info("RezJd API starting (env=%s)", config.APP_ENV)
+    if config.DATABASE_URL:
+        try:
+            from app.db.session import session_scope
+            from app.services.jobs.ingestion_service import mark_orphaned_runs_failed
+
+            with session_scope() as db:
+                orphaned = mark_orphaned_runs_failed(db)
+            if orphaned:
+                logger.warning("Marked %d orphaned ingestion run(s) as failed on startup", orphaned)
+        except Exception:
+            logger.exception("Orphaned-run cleanup failed (API continues anyway)")
+        try:
+            scheduler.start()
+        except Exception:
+            logger.exception("Job scheduler failed to start (API continues without it)")
     yield
+    scheduler.stop()
     dispose_engine()
     logger.info("RezJd API shutting down")
 
