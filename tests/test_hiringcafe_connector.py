@@ -200,6 +200,32 @@ def test_on_progress_called_after_each_page_with_running_count(monkeypatch):
     assert len(results) == 4
 
 
+def test_on_batch_called_once_per_page_before_moving_to_the_next(monkeypatch):
+    pages = [
+        _fake_page_html([_hit("r1"), _hit("r2")]),
+        _fake_page_html([_hit("r3")]),
+        _fake_page_html([_hit("r4")], is_last=True),
+    ]
+    calls = {"n": 0}
+
+    def fake_get(self, url, *, json_response=False):
+        html = pages[min(calls["n"], len(pages) - 1)]
+        calls["n"] += 1
+        return html
+
+    monkeypatch.setattr(HiringCafeConnector, "_get", fake_get)
+    cfg = CONN.validate_config({"max_pages": 0, "fetch_details": False})
+    batches: list[list[str]] = []
+    results, _ = CONN._fetch_jobs_with_notes(
+        cfg, on_batch=lambda hits: batches.append([h["requisition_id"] for h in hits])
+    )
+
+    # One call per page, with just that page's jobs - not the whole run's
+    # jobs dumped at the end - so the caller can save each page as it goes.
+    assert batches == [["r1", "r2"], ["r3"], ["r4"]]
+    assert len(results) == 4
+
+
 def test_on_progress_keeps_reporting_during_slow_detail_fetch(monkeypatch):
     """With fetch_details on, discovery can finish long before every job's
     full description has been fetched - on_progress must keep firing through
@@ -215,9 +241,9 @@ def test_on_progress_keeps_reporting_during_slow_detail_fetch(monkeypatch):
 
     detail_progress = [p for p in progress if p[1] is not None]
     assert detail_progress == [
-        (3, "Fetching full descriptions: 1/3"),
-        (3, "Fetching full descriptions: 2/3"),
-        (3, "Fetching full descriptions: 3/3"),
+        (1, "Page 0: fetching full descriptions 1/3"),
+        (2, "Page 0: fetching full descriptions 2/3"),
+        (3, "Page 0: fetching full descriptions 3/3"),
     ]
 
 

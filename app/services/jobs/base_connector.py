@@ -147,6 +147,7 @@ class JobSourceConnector(ABC):
     def fetch_result(
         self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
         on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
+        on_batch: Optional[Callable[[list[Any]], None]] = None,
     ) -> "FetchResult":
         """Fetch plus metadata. Connectors with partial results override this.
 
@@ -161,6 +162,14 @@ class JobSourceConnector(ABC):
         count, such as a slow per-job enrichment pass after discovery is
         already complete. Connectors that fetch everything in one request
         (most of them) simply ignore it.
+
+        ``on_batch``, when given, is called with each raw, caller-sized
+        chunk of records as soon as it's ready (e.g. one page at a time),
+        *before* fetching continues - so the caller can persist it right
+        away rather than only after everything has been fetched. A run that
+        fails partway through then has already saved everything up to that
+        point. Connectors that fetch everything in one request simply ignore
+        it; there every record is one chunk by definition.
         """
         return FetchResult(self.fetch_jobs(config, client=client), self.returns_complete_listing, [], {})
 

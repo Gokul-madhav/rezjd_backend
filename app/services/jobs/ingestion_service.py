@@ -329,6 +329,50 @@ def _known_detailed_descriptions(db: Session, source: JobSource) -> dict[str, di
     return known
 
 
+def _normalize_and_upsert_raw(
+    db: Session, source: JobSource, connector, cfg: dict[str, Any], raw_items: list[dict[str, Any]],
+    now: datetime, counts: dict, errors: list[str], seen_external_ids: set[str],
+    skill_cache: dict[str, uuid.UUID],
+) -> list[uuid.UUID]:
+    """Normalize one chunk of raw connector records and upsert it.
+
+    ``seen_external_ids`` is shared across every call for one run (not just
+    this chunk), so a duplicate external_id arriving on a later page/batch
+    is still caught the same way a single-shot fetch would have caught it.
+    """
+    normalized: list[NormalizedJob] = []
+    for raw in raw_items:
+        try:
+            item = connector.normalize_job(raw, cfg)
+        except InvalidJobRecord as exc:
+            counts["skipped"] += 1
+            errors.append(str(exc))
+            continue
+        except Exception as exc:
+            counts["skipped"] += 1
+            errors.append(f"Normalization error: {type(exc).__name__}")
+            continue
+        if item.external_id and item.external_id in seen_external_ids:
+            counts["skipped"] += 1
+            continue
+        if item.external_id:
+            seen_external_ids.add(item.external_id)
+        normalized.append(item)
+
+    created_ids: list[uuid.UUID] = []
+    size = config.JOB_INGESTION_BATCH_SIZE
+    for start in range(0, len(normalized), size):
+        batch = normalized[start:start + size]
+        try:
+            created_ids.extend(_upsert_batch(db, source, batch, now, counts, errors, skill_cache))
+        except Exception as exc:
+            db.rollback()
+            logger.exception("Batch upsert failed for source %s", source.id)
+            counts["skipped"] += len(batch)
+            errors.append(f"Batch failed: {type(exc).__name__}")
+    return created_ids
+
+
 def run_ingestion(
     db: Session,
     source: JobSource,
@@ -347,19 +391,41 @@ def run_ingestion(
     source.last_attempted_at = now
     db.commit()
 
+    seen_external_ids: set[str] = set()
+    skill_cache: dict[str, uuid.UUID] = {}
+
     def _on_progress(count: int, note: Optional[str] = None) -> None:
         # Best-effort: a progress-commit failure must never fail the whole
         # run just because the admin UI couldn't get a live number. ``note``
         # covers progress that doesn't move the count, e.g. a slow per-job
         # description fetch after every job has already been discovered.
+        # Folding in how many have actually been *saved* so far (when
+        # on_batch is in play) is what makes the log trustworthy, not just
+        # busy-looking - a climbing "discovered" count on its own doesn't
+        # tell the admin anything actually landed in the database yet.
         try:
             run.records_fetched = count
-            if note:
-                run.notes = note[:4000]
+            saved = counts["created"] + counts["updated"]
+            parts = [p for p in (note, f"Saved so far: {saved} ({counts['created']} new, {counts['updated']} updated).") if p]
+            run.notes = " | ".join(parts)[:4000]
             db.commit()
         except Exception:
             db.rollback()
             logger.exception("Failed to persist live progress for run %s", run.id)
+
+    def _on_batch(raw_items: list[dict[str, Any]]) -> None:
+        # Persist each page's jobs immediately rather than waiting for the
+        # whole run to finish - a later failure (exhausted 429 retries, a
+        # restart, anything) then never loses already-fetched work.
+        try:
+            created_ids.extend(
+                _normalize_and_upsert_raw(
+                    db, source, connector, cfg, raw_items, now, counts, errors,
+                    seen_external_ids, skill_cache,
+                )
+            )
+        except Exception:
+            logger.exception("Incremental batch upsert failed for source %s", source.id)
 
     try:
         connector = get_connector(source.provider)
@@ -370,46 +436,28 @@ def run_ingestion(
             # (and 429s) on a recurring scrape - hand the connector what it
             # already knows so it can skip those and reuse this instead.
             cfg["_known_detailed"] = _known_detailed_descriptions(db, source)
-        fetched = connector.fetch_result(cfg, client=client, on_progress=_on_progress)
+        fetched = connector.fetch_result(cfg, client=client, on_progress=_on_progress, on_batch=_on_batch)
         raw_jobs = fetched.records
     except (ConnectorConfigError, ConnectorFetchError) as exc:
-        return _finish(db, source, run, "failed", counts, 0, 0, [str(exc)], now)
+        return _finish_after_partial_fetch(db, source, run, counts, errors, [str(exc)], now)
     except Exception as exc:  # unexpected connector bug: record, never crash the caller
         logger.exception("Unexpected connector failure for source %s", source.id)
-        return _finish(db, source, run, "failed", counts, 0, 0, [f"Unexpected error: {type(exc).__name__}"], now)
+        return _finish_after_partial_fetch(
+            db, source, run, counts, errors, [f"Unexpected error: {type(exc).__name__}"], now
+        )
 
     run.records_fetched = len(raw_jobs)
-    normalized: list[NormalizedJob] = []
-    seen_ids: set[str] = set()
-    for raw in raw_jobs:
-        try:
-            item = connector.normalize_job(raw, cfg)
-        except InvalidJobRecord as exc:
-            counts["skipped"] += 1
-            errors.append(str(exc))
-            continue
-        except Exception as exc:
-            counts["skipped"] += 1
-            errors.append(f"Normalization error: {type(exc).__name__}")
-            continue
-        if item.external_id and item.external_id in seen_ids:
-            counts["skipped"] += 1
-            continue
-        if item.external_id:
-            seen_ids.add(item.external_id)
-        normalized.append(item)
-
-    size = config.JOB_INGESTION_BATCH_SIZE
-    skill_cache: dict[str, uuid.UUID] = {}
-    for start in range(0, len(normalized), size):
-        batch = normalized[start:start + size]
-        try:
-            created_ids.extend(_upsert_batch(db, source, batch, now, counts, errors, skill_cache))
-        except Exception as exc:
-            db.rollback()
-            logger.exception("Batch upsert failed for source %s", source.id)
-            counts["skipped"] += len(batch)
-            errors.append(f"Batch failed: {type(exc).__name__}")
+    # hiringcafe already normalized and upserted every job incrementally via
+    # _on_batch above (one page at a time, as it was fetched) - doing it
+    # again here would double-process (and double-count) every job.
+    # Every other connector returns everything in one shot and still uses
+    # this single bulk pass, unchanged.
+    if source.provider != "hiringcafe":
+        created_ids.extend(
+            _normalize_and_upsert_raw(
+                db, source, connector, cfg, raw_jobs, now, counts, errors, seen_external_ids, skill_cache,
+            )
+        )
 
     if fetched.config_updates:
         source = db.merge(source)
@@ -468,6 +516,21 @@ def _finish(
     db.commit()
     db.refresh(run)
     return run
+
+
+def _finish_after_partial_fetch(
+    db: Session, source: JobSource, run: JobIngestionRun, counts: dict, errors: list[str],
+    new_errors: list[str], now: datetime,
+) -> JobIngestionRun:
+    """Finish a run whose fetch failed outright (bad config, exhausted
+    retries, an unexpected bug) - but credit whatever on_batch already saved
+    before that happened instead of reporting a total loss. ``run.records_
+    fetched`` already reflects the discovery count at the point of failure
+    (kept live via on_progress), so it's used as-is rather than 0.
+    """
+    saved = counts["created"] + counts["updated"]
+    status = "partial" if saved else "failed"
+    return _finish(db, source, run, status, counts, run.records_fetched or 0, 0, [*errors, *new_errors], now)
 
 
 def purge_old_records(db: Session, now: Optional[datetime] = None) -> dict[str, int]:

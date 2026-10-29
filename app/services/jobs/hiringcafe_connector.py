@@ -449,6 +449,7 @@ class HiringCafeConnector(JobSourceConnector):
     def _fetch_jobs_with_notes(
         self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
         on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
+        on_batch: Optional[Callable[[list[dict[str, Any]]], None]] = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Core fetch, returning (results, admin-visible notes).
 
@@ -457,14 +458,15 @@ class HiringCafeConnector(JobSourceConnector):
         ``on_progress``, if given, is called after every page with the
         running hit count - so an admin watching a long "scrape to the last
         page" run sees the count climb in near-real-time instead of staring
-        at zero until it finishes. With ``fetch_details`` on, discovery can
-        actually be the quick part - fetching each job's full description is
-        one extra HTTP request per job, so for hundreds of hits it's often
-        the slower phase. The count stays fixed at the final discovered total
-        through that phase (nothing new is being discovered, so bumping it
-        further would just have to drop back down at the end); the status
-        string carries the "still working" signal instead, e.g.
-        "fetching full descriptions: 42/719".
+        at zero until it finishes, plus a status string during the
+        (typically slower) per-job description-fetch phase.
+
+        ``on_batch``, if given, is called once per page with that page's
+        fully-detailed hits - *before* moving on to the next page, not after
+        every page has been scanned. This lets the caller persist each
+        page's jobs immediately, so a run that fails partway through (e.g.
+        exhausts its retries on a 429) has already saved everything up to
+        that point instead of losing the whole run.
         """
         max_pages = config.get("max_pages", app_config.HIRINGCAFE_DEFAULT_MAX_PAGES)
         minutes = config.get("minutes")
@@ -492,6 +494,8 @@ class HiringCafeConnector(JobSourceConnector):
         # 0 = no page limit - scrape to the last page, bounded only by
         # JOB_INGESTION_MAX_JOBS_PER_SOURCE and the recency cutoff below.
         page_range = itertools.count() if max_pages == 0 else range(max_pages)
+        fetch_details = config.get("fetch_details", True)
+        known_detailed = config.get("_known_detailed") or {}
         for page in page_range:
             page_url = f"{base_url}{separator}page={page}"
             page_urls.append(page_url)
@@ -503,6 +507,7 @@ class HiringCafeConnector(JobSourceConnector):
                 break
 
             boundary_reached = False
+            page_hits: list[dict[str, Any]] = []
             for hit in hits:
                 posted = parse_datetime((hit.get("v5_processed_job_data") or {}).get("estimated_publish_date"))
                 too_old = cutoff is not None and posted is not None and posted < cutoff
@@ -520,36 +525,42 @@ class HiringCafeConnector(JobSourceConnector):
                     # may still be both relevant and recent - skip, don't stop.
                     continue
                 consecutive_old = 0
-                results.append(hit)
-                if len(results) >= app_config.JOB_INGESTION_MAX_JOBS_PER_SOURCE:
+                page_hits.append(hit)
+                if len(results) + len(page_hits) >= app_config.JOB_INGESTION_MAX_JOBS_PER_SOURCE:
                     boundary_reached = True
                     break
 
+            # Each page's jobs get their full descriptions fetched - and are
+            # handed to the caller via on_batch - before moving to the next
+            # page, not after every page has been scanned. That way a run
+            # that fails partway (e.g. exhausts its 429 retries on page 40)
+            # has already saved everything through page 39, instead of
+            # losing the whole run's work because nothing was persisted yet.
+            if fetch_details:
+                for index, hit in enumerate(page_hits):
+                    if str(hit.get("requisition_id")) not in known_detailed:
+                        detail = self._fetch_description(hit)
+                        if detail:
+                            for key, value in detail.items():
+                                if isinstance(value, dict) and isinstance(hit.get(key), dict):
+                                    hit[key] = {**hit[key], **value}
+                                else:
+                                    hit[key] = value
+                    if on_progress is not None:
+                        on_progress(
+                            len(results) + index + 1,
+                            f"Page {page}: fetching full descriptions {index + 1}/{len(page_hits)}",
+                        )
+
+            results.extend(page_hits)
+            if on_batch is not None and page_hits:
+                on_batch(page_hits)
             if on_progress is not None:
                 on_progress(len(results), None)
 
             is_last = bool(page_props.get("ssrIsLastPage"))
             if boundary_reached or is_last:
                 break
-
-        if config.get("fetch_details", True):
-            # Jobs ingestion already has a full description for (from a
-            # previous run) don't need another per-job request for the same
-            # thing - that redundant re-fetch is the dominant source of this
-            # connector's request volume on any recurring scrape.
-            known_detailed = config.get("_known_detailed") or {}
-            total = len(results)
-            for index, hit in enumerate(results):
-                if str(hit.get("requisition_id")) not in known_detailed:
-                    detail = self._fetch_description(hit)
-                    if detail:
-                        for key, value in detail.items():
-                            if isinstance(value, dict) and isinstance(hit.get(key), dict):
-                                hit[key] = {**hit[key], **value}
-                            else:
-                                hit[key] = value
-                if on_progress is not None:
-                    on_progress(total, f"Fetching full descriptions: {index + 1}/{total}")
 
         notes = [f"Search URL: {base_url}"]
         if len(page_urls) > 1:
@@ -576,8 +587,11 @@ class HiringCafeConnector(JobSourceConnector):
     def fetch_result(
         self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
         on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
+        on_batch: Optional[Callable[[list[dict[str, Any]]], None]] = None,
     ) -> FetchResult:
-        results, notes = self._fetch_jobs_with_notes(config, client=client, on_progress=on_progress)
+        results, notes = self._fetch_jobs_with_notes(
+            config, client=client, on_progress=on_progress, on_batch=on_batch
+        )
         return FetchResult(results, self.returns_complete_listing, notes, {})
 
     # -- Normalize ----------------------------------------------------------

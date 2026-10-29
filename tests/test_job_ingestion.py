@@ -40,8 +40,8 @@ def hc_source(db_session):
                          configuration={"days": 7, "fetch_details": True})
 
 
-def _hc_page_html(hit: dict) -> str:
-    page_props = {"ssrHits": [hit], "ssrPageSize": 1, "ssrTotalCount": 1, "ssrIsLastPage": True}
+def _hc_page_html(hit: dict, *, is_last: bool = True) -> str:
+    page_props = {"ssrHits": [hit], "ssrPageSize": 1, "ssrTotalCount": 1, "ssrIsLastPage": is_last}
     next_data = {"props": {"pageProps": page_props}}
     link = f'<a href="/job/x-{hit["requisition_id"]}">j</a>'
     return f'<html>{link}<script id="__NEXT_DATA__" type="application/json">{json.dumps(next_data)}</script></html>'
@@ -263,7 +263,7 @@ def test_run_ingestion_commits_live_progress_during_fetch(db_session, sql_engine
     reader = sessionmaker(bind=sql_engine, autoflush=False, expire_on_commit=False)()
     seen: list[int] = []
 
-    def fake_fetch_result(self, cfg, *, client=None, on_progress=None):
+    def fake_fetch_result(self, cfg, *, client=None, on_progress=None, on_batch=None):
         on_progress(1)
         run = reader.scalar(select(JobIngestionRun).where(JobIngestionRun.source_id == gh_source.id))
         seen.append(run.records_fetched)
@@ -356,3 +356,47 @@ def test_repeat_hiringcafe_run_skips_known_job_and_keeps_its_description(db_sess
     db_session.expire_all()
     job = db_session.scalar(select(Job).where(Job.external_id == "r1"))
     assert job.description_text == "Great role."  # preserved, not wiped to empty
+
+
+# ---------------------------------------------------------------------------
+# Incremental persistence: a page's jobs are saved as soon as that page is
+# done, not only once the whole run finishes - so a run that fails partway
+# through doesn't lose everything fetched before the failure.
+# ---------------------------------------------------------------------------
+
+def test_run_ingestion_marks_partial_and_keeps_saved_jobs_when_a_later_page_fails(
+    db_session, hc_source, monkeypatch
+):
+    from app.services.jobs.base_connector import ConnectorFetchError
+
+    page0_hit = {
+        "requisition_id": "r1", "objectID": "r1", "apply_url": "https://hiringcafe.com/job/x-r1",
+        "job_information": {"title": "Backend Engineer"},
+        "v5_processed_job_data": {"company_name": "Acme"},
+    }
+    html0 = _hc_page_html(page0_hit, is_last=False)  # not the last page - the loop will try page 1 next
+    calls = {"n": 0}
+
+    def fake_get(self, url, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return html0
+        raise ConnectorFetchError("RezJd aggregator request failed after 5 attempts (HTTP 429).")
+
+    monkeypatch.setattr(HiringCafeConnector, "_get", fake_get)
+    monkeypatch.setattr(
+        HiringCafeConnector, "_fetch_description",
+        lambda self, h: {"job_information": {"description": "<p>Great role.</p>"}},
+    )
+    hc_source.configuration = {**hc_source.configuration, "max_pages": 0}
+
+    run = run_ingestion(db_session, hc_source, now=NOW)
+
+    # Page 0's job was already saved via on_batch before page 1 blew up -
+    # the run is "partial" (something saved, something failed), not a total
+    # "failed" that would wrongly suggest nothing happened.
+    assert run.status == "partial"
+    assert run.records_created == 1
+    assert "429" in run.error_summary
+    job = db_session.scalar(select(Job).where(Job.external_id == "r1"))
+    assert job is not None and job.description_text == "Great role."

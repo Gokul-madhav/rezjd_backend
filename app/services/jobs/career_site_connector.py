@@ -667,6 +667,7 @@ class CareerSiteConnector(JobSourceConnector):
     def fetch_result(
         self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
         on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
+        on_batch: Optional[Callable[[list[Any]], None]] = None,
     ) -> FetchResult:
         result = collect_career_site(config, client=client)
         # An ATS API returns the full board; a capped page crawl may not.
