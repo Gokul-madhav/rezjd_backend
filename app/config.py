@@ -229,7 +229,7 @@ JOB_STALE_DAYS_HIRINGCAFE = _env_int("JOB_STALE_DAYS_HIRINGCAFE", 3, minimum=1, 
 # A source's own `configuration` can override max_pages/fetch_details per run.
 HIRINGCAFE_IMPERSONATE = _env("HIRINGCAFE_IMPERSONATE", "chrome")
 HIRINGCAFE_REQUEST_DELAY_SECONDS = _env_float(
-    "HIRINGCAFE_REQUEST_DELAY_SECONDS", 0.5, minimum=0.0, maximum=10.0
+    "HIRINGCAFE_REQUEST_DELAY_SECONDS", 1.5, minimum=0.0, maximum=10.0
 )
 HIRINGCAFE_TIMEOUT_SECONDS = _env_int("HIRINGCAFE_TIMEOUT_SECONDS", 40, minimum=5, maximum=120)
 HIRINGCAFE_MAX_RETRIES = _env_int("HIRINGCAFE_MAX_RETRIES", 5, minimum=1, maximum=10)

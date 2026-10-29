@@ -1,6 +1,7 @@
 """Ingestion, deduplication, staleness and retention (mocked HTTP, SQLite)."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -11,8 +12,10 @@ from app.db.job_models import Job, JobIngestionRun, JobSkill, SavedJob
 from app.db.models import User
 from app.services.jobs.base_connector import NormalizedJob
 from app.services.jobs.deduplication import DuplicateResolver
+from app.services.jobs.hiringcafe_connector import HiringCafeConnector
 from app.services.jobs.ingestion_service import (
     IngestionInProgress,
+    _known_detailed_descriptions,
     create_source,
     expire_stale_jobs,
     mark_orphaned_runs_failed,
@@ -29,6 +32,19 @@ NOW = datetime(2026, 10, 24, 12, 0, tzinfo=timezone.utc)
 def gh_source(db_session):
     return create_source(db_session, name="Acme", provider="greenhouse",
                          configuration={"board_token": "acme", "company_name": "Acme"})
+
+
+@pytest.fixture()
+def hc_source(db_session):
+    return create_source(db_session, name="HC", provider="hiringcafe",
+                         configuration={"days": 7, "fetch_details": True})
+
+
+def _hc_page_html(hit: dict) -> str:
+    page_props = {"ssrHits": [hit], "ssrPageSize": 1, "ssrTotalCount": 1, "ssrIsLastPage": True}
+    next_data = {"props": {"pageProps": page_props}}
+    link = f'<a href="/job/x-{hit["requisition_id"]}">j</a>'
+    return f'<html>{link}<script id="__NEXT_DATA__" type="application/json">{json.dumps(next_data)}</script></html>'
 
 
 def _count(db, model, *where) -> int:
@@ -281,3 +297,62 @@ def test_mark_orphaned_runs_failed(db_session, gh_source):
 
     # A fresh run can now start immediately - the stale guard is cleared.
     start_run(db_session, gh_source, "admin")
+
+
+# ---------------------------------------------------------------------------
+# HiringCafe: skip a redundant per-job description request on a repeat
+# scrape of a job we already have, without losing the data (the dominant
+# source of this connector's request volume, and 429s, on a recurring run).
+# ---------------------------------------------------------------------------
+
+def test_known_detailed_descriptions_only_includes_jobs_with_a_real_description(db_session, hc_source):
+    db_session.add(Job(
+        source_id=hc_source.id, external_id="r1", title="Backend Engineer", company_name="Acme",
+        application_url="https://hiringcafe.com/job/x-r1", canonical_url="https://hiringcafe.com/job/x-r1",
+        normalized_company_key="acme", normalized_title_key="backend engineer",
+        normalized_location_key="", content_hash="h1", description_text="Great role.",
+        first_seen_at=NOW, last_seen_at=NOW,
+    ))
+    db_session.add(Job(  # no description yet - must not show up as "known"
+        source_id=hc_source.id, external_id="r2", title="Data Engineer", company_name="Acme",
+        application_url="https://hiringcafe.com/job/x-r2", canonical_url="https://hiringcafe.com/job/x-r2",
+        normalized_company_key="acme", normalized_title_key="data engineer",
+        normalized_location_key="", content_hash="h2", description_text=None,
+        first_seen_at=NOW, last_seen_at=NOW,
+    ))
+    db_session.commit()
+
+    known = _known_detailed_descriptions(db_session, hc_source)
+
+    assert set(known) == {"r1"}
+    assert known["r1"]["description_text"] == "Great role."
+
+
+def test_repeat_hiringcafe_run_skips_known_job_and_keeps_its_description(db_session, hc_source, monkeypatch):
+    hit = {
+        "requisition_id": "r1", "objectID": "r1", "apply_url": "https://hiringcafe.com/job/x-r1",
+        "job_information": {"title": "Backend Engineer"},  # listing never carries the description
+        "v5_processed_job_data": {"company_name": "Acme"},
+    }
+    html = _hc_page_html(hit)
+    monkeypatch.setattr(HiringCafeConnector, "_get", lambda self, url, **kw: html)
+    monkeypatch.setattr(
+        HiringCafeConnector, "_fetch_description",
+        lambda self, h: {"job_information": {"description": "<p>Great role.</p>"}},
+    )
+
+    run1 = run_ingestion(db_session, hc_source, now=NOW)
+    assert run1.status == "succeeded" and run1.records_created == 1
+    job = db_session.scalar(select(Job).where(Job.external_id == "r1"))
+    assert job.description_text == "Great role."
+
+    def boom(self, h):
+        raise AssertionError("already-known job must not trigger another per-job request")
+
+    monkeypatch.setattr(HiringCafeConnector, "_fetch_description", boom)
+    run2 = run_ingestion(db_session, hc_source, now=NOW + timedelta(hours=6))
+
+    assert run2.status == "succeeded"
+    db_session.expire_all()
+    job = db_session.scalar(select(Job).where(Job.external_id == "r1"))
+    assert job.description_text == "Great role."  # preserved, not wiped to empty

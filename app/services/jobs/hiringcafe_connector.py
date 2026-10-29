@@ -142,6 +142,16 @@ class HiringCafeConnector(JobSourceConnector):
     # of each one independently retrying into the same rate limit.
     _cooldown_lock = threading.Lock()
     _cooldown_until = 0.0
+    # How many 429s we've hit in a row (reset on the next 200). Cloudflare
+    # kept rate-limiting almost every request in practice - a flat ~30s
+    # cooldown every single time never gave it room to actually calm down,
+    # so repeated 429s now grow the wait instead of repeating the same one.
+    _consecutive_429s = 0
+    # Serializes the actual network call across every concurrent caller (the
+    # scheduler tick and a manual "Scrape now" can and do overlap) so this
+    # process never has two HiringCafe requests in flight at the same
+    # instant - the single biggest avoidable cause of tripping its limiter.
+    _request_lock = threading.Lock()
 
     @property
     def default_stale_days(self) -> int:  # type: ignore[override]
@@ -160,6 +170,15 @@ class HiringCafeConnector(JobSourceConnector):
             HiringCafeConnector._cooldown_until = max(
                 HiringCafeConnector._cooldown_until, time.monotonic() + max(0.0, seconds)
             )
+
+    def _bump_429_streak(self) -> int:
+        with HiringCafeConnector._cooldown_lock:
+            HiringCafeConnector._consecutive_429s += 1
+            return HiringCafeConnector._consecutive_429s
+
+    def _reset_429_streak(self) -> None:
+        with HiringCafeConnector._cooldown_lock:
+            HiringCafeConnector._consecutive_429s = 0
 
     # -- Config ---------------------------------------------------------
 
@@ -305,16 +324,26 @@ class HiringCafeConnector(JobSourceConnector):
             if attempt > 1:
                 time.sleep(min(20.0, 1.5 * (2 ** (attempt - 2))))
             else:
-                time.sleep(app_config.HIRINGCAFE_REQUEST_DELAY_SECONDS)
+                # Jittered, not a fixed metronome - a perfectly periodic
+                # request interval is itself a bot signal. Random between
+                # 1x and 2x the configured base delay.
+                base_delay = app_config.HIRINGCAFE_REQUEST_DELAY_SECONDS
+                time.sleep(base_delay * random.uniform(1.0, 2.0))
             session = self._new_session(attempt - 1)
             try:
-                response = session.get(url, timeout=app_config.HIRINGCAFE_TIMEOUT_SECONDS)
+                # Only one HiringCafe request in flight at a time, process-
+                # wide - two sources (or a scheduled tick overlapping a
+                # manual "Scrape now") firing in parallel doubles the
+                # effective request rate for no benefit.
+                with HiringCafeConnector._request_lock:
+                    response = session.get(url, timeout=app_config.HIRINGCAFE_TIMEOUT_SECONDS)
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 continue
             status = int(response.status_code)
             text = response.text or ""
             if status == 200:
+                self._reset_429_streak()
                 if json_response:
                     try:
                         payload = response.json()
@@ -332,9 +361,18 @@ class HiringCafeConnector(JobSourceConnector):
                     retry_after = float(response.headers.get("Retry-After") or 0)
                 except (TypeError, ValueError):
                     retry_after = 0.0
-                cooldown = max(30.0, retry_after) + random.uniform(0, 5.0)
+                streak = self._bump_429_streak()
+                # Grow the wait with repeated 429s instead of repeating the
+                # same ~30s every time - that never actually gave Cloudflare
+                # room to calm down when it kept rate-limiting us right after
+                # each cooldown ended. Capped so a run still finishes.
+                base_cooldown = max(30.0, retry_after) * (2 ** min(streak - 1, 4))
+                cooldown = min(180.0, base_cooldown) + random.uniform(0, 5.0)
                 self._set_cooldown(cooldown)
-                logger.warning("Rate limited (429) on attempt %d/%d - cooling down %.0fs", attempt, attempts, cooldown)
+                logger.warning(
+                    "Rate limited (429) on attempt %d/%d (streak %d) - cooling down %.0fs",
+                    attempt, attempts, streak, cooldown,
+                )
                 continue
             if status not in (403, 503) and "just a moment" not in head and "cf-chl" not in head:
                 raise ConnectorFetchError(f"RezJd aggregator request failed: {last_error}")
@@ -495,15 +533,21 @@ class HiringCafeConnector(JobSourceConnector):
                 break
 
         if config.get("fetch_details", True):
+            # Jobs ingestion already has a full description for (from a
+            # previous run) don't need another per-job request for the same
+            # thing - that redundant re-fetch is the dominant source of this
+            # connector's request volume on any recurring scrape.
+            known_detailed = config.get("_known_detailed") or {}
             total = len(results)
             for index, hit in enumerate(results):
-                detail = self._fetch_description(hit)
-                if detail:
-                    for key, value in detail.items():
-                        if isinstance(value, dict) and isinstance(hit.get(key), dict):
-                            hit[key] = {**hit[key], **value}
-                        else:
-                            hit[key] = value
+                if str(hit.get("requisition_id")) not in known_detailed:
+                    detail = self._fetch_description(hit)
+                    if detail:
+                        for key, value in detail.items():
+                            if isinstance(value, dict) and isinstance(hit.get(key), dict):
+                                hit[key] = {**hit[key], **value}
+                            else:
+                                hit[key] = value
                 if on_progress is not None:
                     on_progress(total, f"Fetching full descriptions: {index + 1}/{total}")
 
@@ -554,6 +598,16 @@ class HiringCafeConnector(JobSourceConnector):
             raise InvalidJobRecord("RezJd aggregator hit missing title, company or apply_url.")
 
         description, description_text = html_fields(job_info.get("description"))
+        if not description_text:
+            # Either the detail-fetch was deliberately skipped (already have
+            # this job's description from a previous run - see
+            # _fetch_jobs_with_notes) or HiringCafe genuinely returned
+            # nothing. Either way, reuse what's already known rather than
+            # normalizing to empty and overwriting a good stored value with
+            # nothing.
+            known = (config.get("_known_detailed") or {}).get(str(requisition_id))
+            if known:
+                description, description_text = known.get("description"), known.get("description_text")
 
         countries = v5.get("workplace_countries") or []
         cities = v5.get("workplace_cities") or []

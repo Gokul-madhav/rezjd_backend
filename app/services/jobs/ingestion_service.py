@@ -307,6 +307,28 @@ def expire_stale_jobs(db: Session, source: JobSource, now: Optional[datetime] = 
     return stale + past_deadline
 
 
+def _known_detailed_descriptions(db: Session, source: JobSource) -> dict[str, dict[str, Optional[str]]]:
+    """Already-stored {external_id: {description, description_text}} for jobs
+    of this source that have a real description - handed to a connector so
+    it can skip a redundant per-job detail request for a job it already
+    fully has, reusing this instead of fetching nothing and losing the data.
+    """
+    known: dict[str, dict[str, Optional[str]]] = {}
+    rows = db.scalars(
+        select(Job).where(
+            Job.source_id == source.id,
+            Job.external_id.is_not(None),
+            Job.description_text.is_not(None),
+        )
+    )
+    for job in rows:
+        html = job.description
+        if not html and job.description_html_r2_key:
+            html = storage.get_job_description_html(job.description_html_r2_key)
+        known[job.external_id] = {"description": html, "description_text": job.description_text}
+    return known
+
+
 def run_ingestion(
     db: Session,
     source: JobSource,
@@ -342,6 +364,12 @@ def run_ingestion(
     try:
         connector = get_connector(source.provider)
         cfg = connector.validate_config(source.configuration or {})
+        if source.provider == "hiringcafe":
+            # One HiringCafe request per job just to re-fetch a description
+            # we already have is the dominant source of its request volume
+            # (and 429s) on a recurring scrape - hand the connector what it
+            # already knows so it can skip those and reuse this instead.
+            cfg["_known_detailed"] = _known_detailed_descriptions(db, source)
         fetched = connector.fetch_result(cfg, client=client, on_progress=_on_progress)
         raw_jobs = fetched.records
     except (ConnectorConfigError, ConnectorFetchError) as exc:

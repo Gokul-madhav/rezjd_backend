@@ -3,13 +3,22 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import pytest
 
-from app.services.jobs.base_connector import ConnectorConfigError
+from app import config as app_config
+from app.services.jobs.base_connector import ConnectorConfigError, ConnectorFetchError
 from app.services.jobs.hiringcafe_connector import HiringCafeConnector
 
 CONN = HiringCafeConnector()
+
+
+def _reset_rate_limit_state():
+    # Class-level (shared across every instance/test) - isolate each test
+    # from whatever an earlier one left behind.
+    HiringCafeConnector._consecutive_429s = 0
+    HiringCafeConnector._cooldown_until = 0.0
 
 
 def _fake_page_html(hits: list[dict], *, is_last: bool = False, total_count: int = 100) -> str:
@@ -212,6 +221,63 @@ def test_on_progress_keeps_reporting_during_slow_detail_fetch(monkeypatch):
     ]
 
 
+# ---------------------------------------------------------------------------
+# _known_detailed: skip a redundant per-job request for a job ingestion
+# already has a full description for (the dominant source of this
+# connector's request volume on any recurring scrape).
+# ---------------------------------------------------------------------------
+
+def test_known_detailed_job_skips_the_per_job_description_request(monkeypatch):
+    html = _fake_page_html([_hit("r1"), _hit("r2")], is_last=True)
+    monkeypatch.setattr(HiringCafeConnector, "_get", lambda self, url, **kw: html)
+    fetched_ids: list[str] = []
+    monkeypatch.setattr(
+        HiringCafeConnector, "_fetch_description",
+        lambda self, hit: fetched_ids.append(hit["requisition_id"]) or None,
+    )
+
+    cfg = CONN.validate_config({"fetch_details": True})
+    cfg["_known_detailed"] = {"r1": {"description": "<p>old</p>", "description_text": "old"}}
+    CONN._fetch_jobs_with_notes(cfg)
+
+    # r1 is already known - only r2 (genuinely new) triggers a request.
+    assert fetched_ids == ["r2"]
+
+
+def test_normalize_job_backfills_known_description_instead_of_erasing_it():
+    raw = {
+        "requisition_id": "r1",
+        "apply_url": "https://hiringcafe.com/job/x-r1",
+        "job_information": {"title": "Backend Engineer"},  # no description in this hit
+        "v5_processed_job_data": {"company_name": "Acme"},
+    }
+    cfg = CONN.validate_config({})
+    cfg["_known_detailed"] = {
+        "r1": {"description": "<p>Great role.</p>", "description_text": "Great role."}
+    }
+
+    job = CONN.normalize_job(raw, cfg)
+
+    # The missing per-job fetch didn't wipe out what we already knew.
+    assert job.description_text == "Great role."
+    assert "Great role" in (job.description or "")
+
+
+def test_normalize_job_without_known_detailed_leaves_description_empty():
+    # No fallback available (e.g. a genuinely new job, or fetch_details was
+    # off from the start) - description legitimately stays empty, not an
+    # error, just the normal "no detail fetched" case.
+    raw = {
+        "requisition_id": "r9",
+        "apply_url": "https://hiringcafe.com/job/x-r9",
+        "job_information": {"title": "Backend Engineer"},
+        "v5_processed_job_data": {"company_name": "Acme"},
+    }
+    cfg = CONN.validate_config({})
+    job = CONN.normalize_job(raw, cfg)
+    assert not job.description_text
+
+
 def test_fetch_result_propagates_on_progress(monkeypatch):
     html = _fake_page_html([_hit("r1")], is_last=True)
     monkeypatch.setattr(HiringCafeConnector, "_get", lambda self, url, **kw: html)
@@ -290,3 +356,69 @@ def test_default_feed_still_stops_after_a_genuine_streak_of_old_hits(monkeypatch
     assert [r["requisition_id"] for r in results] == ["recent"]
     assert calls["n"] == 1  # page1 was never fetched - the genuine streak stopped the scan
     assert any("newest-first" in n for n in notes)
+
+
+# ---------------------------------------------------------------------------
+# _get(): 429 handling - the cooldown must grow with repeated 429s (a flat
+# ~30s every time was never actually giving Cloudflare room to calm down)
+# and reset on the next success.
+# ---------------------------------------------------------------------------
+
+class _FakeResponse:
+    def __init__(self, status_code: int, text: str = "", headers: Optional[dict] = None):
+        self.status_code = status_code
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self):
+        return {}
+
+
+def _patch_get_internals(monkeypatch, statuses):
+    """Make _get() run instantly and return canned statuses in sequence."""
+    monkeypatch.setattr("app.services.jobs.hiringcafe_connector.time.sleep", lambda *_: None)
+    monkeypatch.setattr("app.services.jobs.hiringcafe_connector.random.uniform", lambda a, b: 0.0)
+    monkeypatch.setattr(HiringCafeConnector, "_wait_cooldown", lambda self: None)
+    responses = iter(statuses)
+
+    class _FakeSession:
+        def get(self, url, timeout=None):
+            status = next(responses)
+            text = '<script id="__NEXT_DATA__" type="application/json">{}</script>' if status == 200 else ""
+            return _FakeResponse(status, text)
+
+    monkeypatch.setattr(HiringCafeConnector, "_new_session", lambda self, attempt: _FakeSession())
+
+
+def test_consecutive_429s_grow_the_cooldown(monkeypatch):
+    _reset_rate_limit_state()
+    cooldowns: list[float] = []
+    monkeypatch.setattr(HiringCafeConnector, "_set_cooldown", lambda self, seconds: cooldowns.append(seconds))
+    _patch_get_internals(monkeypatch, [429] * app_config.HIRINGCAFE_MAX_RETRIES)
+
+    with pytest.raises(ConnectorFetchError):
+        CONN._get("https://hiringcafe.com/classic")
+
+    assert len(cooldowns) == app_config.HIRINGCAFE_MAX_RETRIES
+    # Each 429 in this streak escalates past the one before it (until the cap).
+    assert cooldowns == sorted(cooldowns)
+    assert cooldowns[1] > cooldowns[0]
+    assert cooldowns[-1] <= 180.0  # capped - a run must still eventually finish
+
+
+def test_success_resets_the_429_streak_for_the_next_call(monkeypatch):
+    _reset_rate_limit_state()
+    cooldowns: list[float] = []
+    monkeypatch.setattr(HiringCafeConnector, "_set_cooldown", lambda self, seconds: cooldowns.append(seconds))
+
+    _patch_get_internals(monkeypatch, [429, 429, 200])
+    CONN._get("https://hiringcafe.com/classic")
+    assert HiringCafeConnector._consecutive_429s == 0  # the 200 reset it
+    first_call_cooldowns = list(cooldowns)
+
+    cooldowns.clear()
+    _patch_get_internals(monkeypatch, [429, 200])
+    CONN._get("https://hiringcafe.com/classic")
+    # Starts back at the base cooldown, not continuing to escalate from the
+    # previous call's streak of 2.
+    assert cooldowns[0] == first_call_cooldowns[0]
