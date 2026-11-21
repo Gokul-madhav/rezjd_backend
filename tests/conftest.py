@@ -20,6 +20,7 @@ os.environ["FIREBASE_DATABASE_URL"] = ""
 os.environ["ADMIN_UIDS"] = ""
 os.environ["ADMIN_EMAILS"] = ""
 os.environ["DATABASE_URL"] = ""
+os.environ["JOB_INGESTION_MIN_INTERVAL_SECONDS"] = "0"  # no per-host pacing in unit tests
 os.environ["CAREER_BROWSER_RENDERING"] = "false"  # never launch Chromium in unit tests
 # Never let a developer's real R2 credentials leak into the test environment
 # (R2_ENABLED would flip true and _client() would try to import boto3/hit the

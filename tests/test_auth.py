@@ -80,6 +80,28 @@ def test_expired_or_invalid_token_is_401(monkeypatch):
     assert "expired" not in exc.value.detail.lower() or "invalid" in exc.value.detail.lower()
 
 
+def test_session_older_than_max_age_is_rejected(monkeypatch):
+    import time as _time
+
+    monkeypatch.setattr(auth_module, "get_app", lambda: object())
+    monkeypatch.setattr(config, "SESSION_MAX_AGE_SECONDS", 3 * 60 * 60)
+    stale = {"uid": "u", "auth_time": int(_time.time()) - 3 * 60 * 60 - 60}
+    monkeypatch.setattr("firebase_admin.auth.verify_id_token", lambda *a, **k: stale)
+    with pytest.raises(HTTPException) as exc:
+        verify_firebase_token("some.jwt.token")
+    assert exc.value.status_code == 401
+
+
+def test_session_within_max_age_is_accepted(monkeypatch):
+    import time as _time
+
+    monkeypatch.setattr(auth_module, "get_app", lambda: object())
+    monkeypatch.setattr(config, "SESSION_MAX_AGE_SECONDS", 3 * 60 * 60)
+    fresh = {"uid": "u", "auth_time": int(_time.time()) - 60}
+    monkeypatch.setattr("firebase_admin.auth.verify_id_token", lambda *a, **k: fresh)
+    assert verify_firebase_token("some.jwt.token")["uid"] == "u"
+
+
 def test_oversized_token_rejected_without_firebase():
     with pytest.raises(HTTPException) as exc:
         verify_firebase_token("a" * 9000)

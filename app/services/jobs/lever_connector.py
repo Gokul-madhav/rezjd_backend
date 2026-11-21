@@ -26,13 +26,14 @@ from app import config as app_config
 from app.services.jobs.base_connector import (
     ConnectorConfigError,
     ConnectorFetchError,
+    FetchResult,
     InvalidJobRecord,
     JobSourceConnector,
     NormalizedJob,
     enrich_from_description,
     html_fields,
 )
-from app.services.jobs.http_client import ConnectorHTTPError, get_json
+from app.services.jobs.http_client import NOT_MODIFIED, ConnectorHTTPError, NotModified, get_json
 from app.services.jobs.normalization import (
     clean_text,
     country_from_code,
@@ -91,9 +92,25 @@ class LeverConnector(JobSourceConnector):
     def endpoint(self, config: dict[str, Any]) -> str:
         return f"{_HOSTS[config.get('region', 'global')]}/v0/postings/{config['site']}"
 
+    def fetch_result(self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
+                     on_progress=None, on_batch=None) -> FetchResult:
+        """Conditional fetch: an unchanged first page costs one 304 response."""
+        validators = dict(config.get("_http_validators") or {})
+        try:
+            jobs = self.fetch_jobs({**config, "_http_validators": validators}, client=client)
+        except NotModified:
+            return FetchResult([], False, ["Postings unchanged since the last run (HTTP 304)."], {},
+                               not_modified=True)
+        # Validators describe page 1 only, so they are kept only when the
+        # whole listing fitted on that page.
+        updates = {"_http_validators": validators if len(jobs) < PAGE_SIZE else {}}
+        return FetchResult(jobs, True, [], updates)
+
     def fetch_jobs(
         self, config: dict[str, Any], *, client: Optional[httpx.Client] = None
     ) -> list[dict[str, Any]]:
+        validators = config.get("_http_validators")
+        validators = validators if isinstance(validators, dict) else None
         results: list[dict[str, Any]] = []
         skip = 0
         cap = app_config.JOB_INGESTION_MAX_JOBS_PER_SOURCE
@@ -103,11 +120,14 @@ class LeverConnector(JobSourceConnector):
                     self.endpoint(config),
                     params={"mode": "json", "skip": skip, "limit": PAGE_SIZE},
                     client=client,
+                    validators=validators if skip == 0 else None,
                 )
             except ConnectorHTTPError as exc:
                 if exc.status_code == 404:
                     raise ConnectorFetchError("Lever site not found (check site).") from exc
                 raise ConnectorFetchError(f"Lever request failed: {exc}") from exc
+            if page is NOT_MODIFIED:
+                raise NotModified()
             if not isinstance(page, list):
                 raise ConnectorFetchError("Unexpected Lever response format.")
             results.extend(p for p in page if isinstance(p, dict))

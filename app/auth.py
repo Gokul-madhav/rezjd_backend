@@ -6,6 +6,7 @@ request body or URL are never treated as proof of ownership.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -74,11 +75,21 @@ def verify_firebase_token(token: str) -> dict[str, Any]:
 
     try:
         from firebase_admin import auth as firebase_auth
-        return firebase_auth.verify_id_token(token, app=app, check_revoked=False)
+        claims = firebase_auth.verify_id_token(token, app=app, check_revoked=False)
     except Exception as exc:
         # Do not log the token or full exception payload.
         logger.info("Rejected Firebase ID token (%s)", type(exc).__name__)
         raise _unauthorized("Invalid or expired authentication token.") from exc
+
+    # Enforce a maximum session length measured from the original sign-in.
+    # `auth_time` is preserved across ID-token refreshes, so a refreshed token
+    # cannot keep a stale login alive.
+    auth_time = claims.get("auth_time")
+    if not isinstance(auth_time, (int, float)) or (
+        time.time() - auth_time > config.SESSION_MAX_AGE_SECONDS
+    ):
+        raise _unauthorized("Your session has expired. Please sign in again.")
+    return claims
 
 
 def get_current_user(

@@ -18,12 +18,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 import httpx
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import config
-from app.db.job_models import Job, JobIngestionRun, JobSkill, JobSource, SavedJob
+from app.db.job_models import SCHEDULER_SETTING_ID, Job, JobIngestionRun, JobSkill, JobSource, SavedJob, SchedulerSetting
 from app.db.models import Skill
 from app.services import storage
 from app.services.career import get_or_create_skill, normalize_skill_name
@@ -34,6 +34,14 @@ from app.services.jobs.base_connector import (
     NormalizedJob,
 )
 from app.services.jobs.deduplication import DuplicateResolver
+from app.services.jobs.failure_classifier import (
+    STATUS_ACTIVE,
+    STATUS_BLOCKED,
+    FailureClass,
+    breaker_decision,
+    classify_exception,
+    in_cooldown,
+)
 from app.services.jobs.source_registry import get_connector
 
 logger = logging.getLogger(__name__)
@@ -332,7 +340,7 @@ def _known_detailed_descriptions(db: Session, source: JobSource) -> dict[str, di
 def _normalize_and_upsert_raw(
     db: Session, source: JobSource, connector, cfg: dict[str, Any], raw_items: list[dict[str, Any]],
     now: datetime, counts: dict, errors: list[str], seen_external_ids: set[str],
-    skill_cache: dict[str, uuid.UUID],
+    skill_cache: dict[str, uuid.UUID], skip_posted_before: Optional[datetime] = None,
 ) -> list[uuid.UUID]:
     """Normalize one chunk of raw connector records and upsert it.
 
@@ -353,6 +361,10 @@ def _normalize_and_upsert_raw(
             errors.append(f"Normalization error: {type(exc).__name__}")
             continue
         if item.external_id and item.external_id in seen_external_ids:
+            counts["skipped"] += 1
+            continue
+        if _posted_before(item.posted_at, skip_posted_before):
+            # Would only be deleted again by the max-age sweep - don't save it.
             counts["skipped"] += 1
             continue
         if item.external_id:
@@ -386,6 +398,9 @@ def run_ingestion(
     run = run or start_run(db, source, trigger)
     now = now or utcnow()
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0}
+    # With the admin's auto-cleanup on, don't save jobs the next sweep would
+    # only delete again.
+    skip_posted_before = auto_cleanup_cutoff(db, now)
     errors: list[str] = []
     created_ids: list[uuid.UUID] = []
     source.last_attempted_at = now
@@ -421,7 +436,7 @@ def run_ingestion(
             created_ids.extend(
                 _normalize_and_upsert_raw(
                     db, source, connector, cfg, raw_items, now, counts, errors,
-                    seen_external_ids, skill_cache,
+                    seen_external_ids, skill_cache, skip_posted_before,
                 )
             )
         except Exception:
@@ -436,15 +451,38 @@ def run_ingestion(
             # (and 429s) on a recurring scrape - hand the connector what it
             # already knows so it can skip those and reuse this instead.
             cfg["_known_detailed"] = _known_detailed_descriptions(db, source)
+        stored_validators = (source.configuration or {}).get("_http_validators")
+        if isinstance(stored_validators, dict) and stored_validators:
+            # Lets a connector make a conditional request (ETag / Last-Modified).
+            cfg["_http_validators"] = dict(stored_validators)
         fetched = connector.fetch_result(cfg, client=client, on_progress=_on_progress, on_batch=_on_batch)
         raw_jobs = fetched.records
     except (ConnectorConfigError, ConnectorFetchError) as exc:
-        return _finish_after_partial_fetch(db, source, run, counts, errors, [str(exc)], now)
+        return _finish_after_partial_fetch(
+            db, source, run, counts, errors, [str(exc)], now,
+            failure_class=classify_exception(exc), retry_after=getattr(exc, "retry_after", None),
+        )
     except Exception as exc:  # unexpected connector bug: record, never crash the caller
         logger.exception("Unexpected connector failure for source %s", source.id)
         return _finish_after_partial_fetch(
-            db, source, run, counts, errors, [f"Unexpected error: {type(exc).__name__}"], now
+            db, source, run, counts, errors, [f"Unexpected error: {type(exc).__name__}"], now,
+            failure_class=classify_exception(exc), retry_after=getattr(exc, "retry_after", None),
         )
+
+    if fetched.not_modified:
+        # The feed is byte-for-byte what we already ingested: nothing to
+        # upsert. Every active job is still listed, so refresh last_seen_at
+        # (throttled) to keep it from drifting towards expiry.
+        db.execute(
+            update(Job)
+            .where(Job.source_id == source.id, Job.status == "active",
+                   Job.last_seen_at <= now - _LAST_SEEN_TOUCH_THROTTLE)
+            .values(last_seen_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        return _finish(db, source, run, "succeeded", counts, 0, 0, errors, now,
+                       [n for n in fetched.notes if n])
 
     run.records_fetched = len(raw_jobs)
     # hiringcafe already normalized and upserted every job incrementally via
@@ -456,12 +494,18 @@ def run_ingestion(
         created_ids.extend(
             _normalize_and_upsert_raw(
                 db, source, connector, cfg, raw_jobs, now, counts, errors, seen_external_ids, skill_cache,
+                skip_posted_before,
             )
         )
 
     if fetched.config_updates:
+        updates = dict(fetched.config_updates)
+        if errors:
+            # Never remember "unchanged" validators for a run that lost
+            # records: the next run must download and retry the full feed.
+            updates["_http_validators"] = {}
         source = db.merge(source)
-        source.configuration = {**(source.configuration or {}), **fetched.config_updates}
+        source.configuration = {**(source.configuration or {}), **updates}
 
     expired = 0
     if fetched.complete:
@@ -493,9 +537,15 @@ def _finish(
     errors: list[str],
     now: datetime,
     notes: Optional[list[str]] = None,
+    failure_class: Optional[FailureClass] = None,
+    retry_after: Optional[float] = None,
 ) -> JobIngestionRun:
     run = db.merge(run)
     source = db.merge(source)
+    if failure_class is None:
+        failure_class = FailureClass.UNKNOWN_ERROR if status == "failed" else FailureClass.SUCCESS
+    run.failure_class = failure_class.value
+    _apply_breaker(source, failure_class, now, retry_after)
     run.notes = ("\n".join(dict.fromkeys(notes or [])))[:4000] or None
     run.status = status
     run.completed_at = utcnow()
@@ -518,9 +568,60 @@ def _finish(
     return run
 
 
+#: Providers whose own connector manages pacing/cooldowns. Their runs are
+#: still classified and counted, but the breaker never parks them.
+BREAKER_EXEMPT_PROVIDERS = frozenset({"hiringcafe"})
+
+
+def _apply_breaker(source: JobSource, failure_class: FailureClass, now: datetime,
+                   retry_after: Optional[float]) -> None:
+    """Update a source's health after a run (the per-source circuit breaker).
+
+    Success closes the breaker. A failure records its class, counts it and
+    sets ``cooldown_until``; access denials and bot challenges mark the source
+    ``blocked`` so it waits for a person instead of being retried.
+    """
+    if failure_class == FailureClass.SUCCESS:
+        source.source_status = STATUS_ACTIVE
+        source.consecutive_failures = 0
+        source.last_failure_class = None
+        source.cooldown_until = None
+        return
+    source.consecutive_failures = (source.consecutive_failures or 0) + 1
+    source.last_failure_at = now
+    source.last_failure_class = failure_class.value
+    if source.provider in BREAKER_EXEMPT_PROVIDERS:
+        return
+    decision = breaker_decision(failure_class, source.consecutive_failures, retry_after)
+    source.source_status = decision.status
+    source.cooldown_until = now + decision.cooldown if decision.cooldown else None
+
+
+def source_is_runnable(source: JobSource, now: Optional[datetime] = None) -> tuple[bool, str]:
+    """Whether a fetch may be attempted right now, and why not."""
+    now = now or utcnow()
+    if in_cooldown(source.cooldown_until, now):
+        return False, (
+            f"This source is cooling down until {source.cooldown_until:%Y-%m-%d %H:%M} UTC "
+            f"after: {source.last_failure_class or 'a failure'}."
+        )
+    return True, ""
+
+
+def reset_source_health(db: Session, source: JobSource) -> JobSource:
+    """Admin action: close the breaker so the source can be tried again."""
+    source.source_status = STATUS_ACTIVE
+    source.consecutive_failures = 0
+    source.cooldown_until = None
+    db.commit()
+    db.refresh(source)
+    return source
+
+
 def _finish_after_partial_fetch(
     db: Session, source: JobSource, run: JobIngestionRun, counts: dict, errors: list[str],
-    new_errors: list[str], now: datetime,
+    new_errors: list[str], now: datetime, *, failure_class: Optional[FailureClass] = None,
+    retry_after: Optional[float] = None,
 ) -> JobIngestionRun:
     """Finish a run whose fetch failed outright (bad config, exhausted
     retries, an unexpected bug) - but credit whatever on_batch already saved
@@ -530,7 +631,72 @@ def _finish_after_partial_fetch(
     """
     saved = counts["created"] + counts["updated"]
     status = "partial" if saved else "failed"
-    return _finish(db, source, run, status, counts, run.records_fetched or 0, 0, [*errors, *new_errors], now)
+    return _finish(
+        db, source, run, status, counts, run.records_fetched or 0, 0, [*errors, *new_errors], now,
+        failure_class=failure_class or FailureClass.UNKNOWN_ERROR, retry_after=retry_after,
+    )
+
+
+_MAX_AGE_CHUNK = 500
+
+
+def auto_cleanup_cutoff(db: Session, now: datetime) -> Optional[datetime]:
+    """The admin's auto-cleanup cutoff, or None while auto-cleanup is off."""
+    settings = db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
+    if settings is None or not settings.cleanup_enabled:
+        return None
+    return now - timedelta(days=settings.cleanup_max_age_days)
+
+
+def _posted_before(posted_at: Optional[datetime], cutoff: Optional[datetime]) -> bool:
+    if cutoff is None or posted_at is None:
+        return False
+    if posted_at.tzinfo is None:
+        posted_at = posted_at.replace(tzinfo=timezone.utc)
+    return posted_at < cutoff
+
+
+def _old_job_condition(cutoff: datetime):
+    # Age = posted date, falling back to when RezJd first saw the job.
+    return (
+        func.coalesce(Job.posted_at, Job.first_seen_at) < cutoff,
+        Job.id.not_in(select(SavedJob.job_id)),
+    )
+
+
+def count_jobs_older_than(db: Session, days: int, now: Optional[datetime] = None) -> int:
+    """How many jobs a cleanup with this age threshold would delete."""
+    cutoff = (now or utcnow()) - timedelta(days=days)
+    return db.scalar(select(func.count()).select_from(Job).where(*_old_job_condition(cutoff))) or 0
+
+
+def delete_jobs_older_than(db: Session, days: int, now: Optional[datetime] = None) -> int:
+    """Delete every job older than ``days`` unless a user saved it. Returns the count."""
+    if days < 1:
+        raise ValueError("days must be at least 1")
+    cutoff = (now or utcnow()) - timedelta(days=days)
+    condition = _old_job_condition(cutoff)
+    # Work in short chunks: each chunk's rows are deleted and committed (so no
+    # long-held transaction or lock), then its R2 objects are removed in one
+    # bulk request instead of one network round trip per job.
+    deleted = 0
+    while True:
+        rows = db.execute(
+            select(Job.id, Job.description_html_r2_key).where(*condition).limit(_MAX_AGE_CHUNK)
+        ).all()
+        if not rows:
+            break
+        ids = [r[0] for r in rows]
+        deleted += db.execute(
+            delete(Job).where(Job.id.in_(ids)).execution_options(synchronize_session=False)
+        ).rowcount or 0
+        db.commit()
+        storage.delete_job_description_html_many(r[1] for r in rows)
+        if len(rows) < _MAX_AGE_CHUNK:
+            break
+    if deleted:
+        logger.info("Deleted %s job(s) older than %s day(s)", deleted, days)
+    return deleted
 
 
 def purge_old_records(db: Session, now: Optional[datetime] = None) -> dict[str, int]:
@@ -651,6 +817,10 @@ def due_sources(
         .where(
             JobSource.is_enabled.is_(True),
             or_(JobSource.next_run_at.is_(None), JobSource.next_run_at <= now),
+            # Circuit breaker: blocked sources wait for an admin; cooling-down
+            # sources wait out their cooldown. Neither holds up the others.
+            JobSource.source_status != STATUS_BLOCKED,
+            or_(JobSource.cooldown_until.is_(None), JobSource.cooldown_until <= now),
         )
         .order_by(JobSource.next_run_at.is_not(None), JobSource.next_run_at, JobSource.name)
     )

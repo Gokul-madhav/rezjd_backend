@@ -6,3 +6,9 @@ __pycache__
 .env.example
 tests
 bin
+.venv-local
+.env.*
+!.env.example
+rezjd_backend.env
+*service-account*.json
+*serviceAccount*.json

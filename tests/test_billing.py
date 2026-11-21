@@ -15,6 +15,7 @@ from app.services.store import (
 )
 from app.models import AnalyzeResponse
 from tests.conftest import seed_user
+from tests.sample_docs import JD, RESUME
 
 
 def make_store() -> AppStore:
@@ -204,8 +205,8 @@ def test_analyze_charges_once_and_replays(client, auth_as, monkeypatch):
     monkeypatch.setattr("app.routers.analyze.analyze_resume_jd", fake_analyze)
 
     payload = {
-        "resume_text": "resume text",
-        "jd_text": "job description",
+        "resume_text": RESUME,
+        "jd_text": JD,
         "operation_id": "op_http_analyze_1",
     }
     first = client.post("/analyze/", json=payload)
@@ -231,7 +232,7 @@ def test_analyze_returns_402_without_credits(client, auth_as, monkeypatch):
 
     response = client.post(
         "/analyze/",
-        json={"resume_text": "r", "jd_text": "j", "operation_id": "op_http_nocreds_1"},
+        json={"resume_text": RESUME, "jd_text": JD, "operation_id": "op_http_nocreds_1"},
     )
     assert response.status_code == 402
     assert called == []
@@ -248,7 +249,7 @@ def test_analyze_refunds_on_provider_failure(client, auth_as, monkeypatch):
 
     response = client.post(
         "/analyze/",
-        json={"resume_text": "r", "jd_text": "j", "operation_id": "op_http_refund_1"},
+        json={"resume_text": RESUME, "jd_text": JD, "operation_id": "op_http_refund_1"},
     )
     assert response.status_code == 502
     assert "secret" not in response.text.lower()
@@ -267,7 +268,7 @@ def test_analyze_duplicate_in_flight_returns_409(client, auth_as, monkeypatch):
 
     response = client.post(
         "/analyze/",
-        json={"resume_text": "r", "jd_text": "j", "operation_id": "op_http_dup_0001"},
+        json={"resume_text": RESUME, "jd_text": JD, "operation_id": "op_http_dup_0001"},
     )
     assert response.status_code == 409
     assert client.get("/billing/state").json()["credits"] == 1

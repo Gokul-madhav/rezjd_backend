@@ -65,6 +65,22 @@ class JobSource(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # 0005_source_registry) - reused here rather than re-adding them.
     crawl_interval_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Source health / circuit breaker. ``source_status``, ``consecutive_failures``
+    # and ``last_failure_at`` also pre-exist in the database (migration
+    # 0005_source_registry) and are reused instead of adding duplicates.
+    #   active                  healthy, collected on schedule
+    #   temporarily_unavailable cooling down after a transient/rate-limit failure
+    #   blocked                 access denied / bot challenge: needs manual intervention
+    source_status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="active", server_default="active"
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_failure_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failure_class: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    # No scheduled or manual fetch is attempted before this time.
+    cooldown_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("provider", "name", name="uq_job_sources_provider_name"),
@@ -308,6 +324,8 @@ class JobIngestionRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     error_summary: Mapped[Optional[str]] = mapped_column(String(4000), nullable=True)
     # Human-readable collection notes (strategy used, ATS detected, crawl limits).
     notes: Mapped[Optional[str]] = mapped_column(String(4000), nullable=True)
+    # FailureClass of the fetch (SUCCESS, RATE_LIMITED, CHALLENGE_REQUIRED, ...).
+    failure_class: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
 
     __table_args__ = (
         Index("ix_job_ingestion_runs_source_started", "source_id", "started_at"),
@@ -353,7 +371,15 @@ class SchedulerSetting(TimestampMixin, Base):
     last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_run_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     last_run_summary: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
+    # Old-job cleanup, controlled from the admin panel. Off until an admin
+    # turns it on; when on, jobs posted more than cleanup_max_age_days ago
+    # (unless a user saved them) are deleted by the periodic sweep.
+    cleanup_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    cleanup_max_age_days: Mapped[int] = mapped_column(Integer, nullable=False, default=7, server_default="7")
+    cleanup_last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleanup_last_summary: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     __table_args__ = (
         CheckConstraint("interval_minutes >= 5 AND interval_minutes <= 10080", name="scheduler_interval_range"),
+        CheckConstraint("cleanup_max_age_days >= 1 AND cleanup_max_age_days <= 3650", name="scheduler_cleanup_days_range"),
     )

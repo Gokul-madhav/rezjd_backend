@@ -81,6 +81,7 @@ MODEL_SUGGESTIONS = _env("MODEL_SUGGESTIONS", "gpt-4o")
 MODEL_SCORES = _env("MODEL_SCORES", "gpt-4o-mini")
 MODEL_LATEX = _env("MODEL_LATEX", "gpt-4o")
 MODEL_LATEX_REPAIR = _env("MODEL_LATEX_REPAIR", "gpt-4o")
+MODEL_ROAST = _env("MODEL_ROAST", "gpt-4o")
 
 # ---------------------------------------------------------------------------
 # Razorpay
@@ -95,12 +96,24 @@ RAZORPAY_TIMEOUT_SECONDS = _env_int("RAZORPAY_TIMEOUT_SECONDS", 20, minimum=5, m
 FIREBASE_PROJECT_ID = _env("FIREBASE_PROJECT_ID", "")
 FIREBASE_DATABASE_URL = _env("FIREBASE_DATABASE_URL", "")
 FIREBASE_SERVICE_ACCOUNT_FILE = _env("FIREBASE_SERVICE_ACCOUNT_FILE", "")
+if FIREBASE_SERVICE_ACCOUNT_FILE and not os.path.isabs(FIREBASE_SERVICE_ACCOUNT_FILE):
+    # A relative path is resolved against the backend folder, not the current
+    # directory, so the same .env works on any machine and from any shell.
+    FIREBASE_SERVICE_ACCOUNT_FILE = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), FIREBASE_SERVICE_ACCOUNT_FILE
+    )
 FIREBASE_SERVICE_ACCOUNT_JSON = _env("FIREBASE_SERVICE_ACCOUNT_JSON", "")
 
 # Comma-separated allowlists.  Admin status is always resolved server-side;
 # never trust a role stored in the Realtime Database.
 ADMIN_UIDS = frozenset(_env_list("ADMIN_UIDS"))
 ADMIN_EMAILS = frozenset(email.lower() for email in _env_list("ADMIN_EMAILS"))
+
+# Maximum login session length.  A Firebase sign-in older than this is
+# rejected and the user must sign in again (token refreshes do not extend it).
+SESSION_MAX_AGE_SECONDS = _env_int(
+    "SESSION_MAX_AGE_SECONDS", 3 * 60 * 60, minimum=300, maximum=30 * 24 * 60 * 60
+)
 
 # ---------------------------------------------------------------------------
 # PostgreSQL / Supabase (Phase 1 Career Workspace)
@@ -143,6 +156,7 @@ _DEFAULT_ORIGINS = (
     "http://localhost:3000",
     "https://rezjd.in",
     "https://www.rezjd.in",
+    "https://app.rezjd.in",
 )
 ALLOWED_ORIGINS = _env_list("ALLOWED_ORIGINS", _DEFAULT_ORIGINS)
 
@@ -186,7 +200,17 @@ RATE_LIMIT_GPT_PER_MINUTE = _env_int("RATE_LIMIT_GPT_PER_MINUTE", 20, minimum=1)
 RATE_LIMIT_COMPILE_PER_MINUTE = _env_int("RATE_LIMIT_COMPILE_PER_MINUTE", 10, minimum=1)
 RATE_LIMIT_PAYMENT_PER_MINUTE = _env_int("RATE_LIMIT_PAYMENT_PER_MINUTE", 10, minimum=1)
 RATE_LIMIT_TELEMETRY_PER_MINUTE = _env_int("RATE_LIMIT_TELEMETRY_PER_MINUTE", 120, minimum=1)
+RATE_LIMIT_WAITLIST_PER_MINUTE = _env_int("RATE_LIMIT_WAITLIST_PER_MINUTE", 10, minimum=1)
+
+# Founding plans can be bought by anyone while this is true (pre-launch).
+# Set to false at launch: after that only existing founding members can renew,
+# for FOUNDING_RENEWAL_DAYS after their first founding purchase.
+FOUNDING_SALES_OPEN = _env_bool("FOUNDING_SALES_OPEN", True)
+FOUNDING_RENEWAL_DAYS = _env_int("FOUNDING_RENEWAL_DAYS", 365, minimum=1, maximum=3650)
+# Founding prices are limited to the first N buyers (existing members can still renew/upgrade).
+FOUNDING_SPOTS = _env_int("FOUNDING_SPOTS", 300, minimum=1, maximum=1_000_000)
 RATE_LIMIT_JOBS_PER_MINUTE = _env_int("RATE_LIMIT_JOBS_PER_MINUTE", 120, minimum=1)
+RATE_LIMIT_ROAST_PER_MINUTE = _env_int("RATE_LIMIT_ROAST_PER_MINUTE", 6, minimum=1)
 
 
 def _env_float(name: str, default: float, *, minimum: float = 0.0, maximum: float = 1.0) -> float:
@@ -238,6 +262,10 @@ HIRINGCAFE_DEFAULT_MAX_PAGES = _env_int("HIRINGCAFE_DEFAULT_MAX_PAGES", 10, mini
 # In-process scheduler (see app/services/scheduler.py). This only starts the
 # background tick loop; whether it actually runs ingestion is controlled by
 # the scheduler_settings row, editable from the admin panel.
+# Minimum seconds between two requests to the same host (per process).
+JOB_INGESTION_MIN_INTERVAL_SECONDS = _env_float(
+    "JOB_INGESTION_MIN_INTERVAL_SECONDS", 0.5, minimum=0.0, maximum=30.0
+)
 JOB_SCHEDULER_ENABLED = _env_bool("JOB_SCHEDULER_ENABLED", True)
 JOB_SCHEDULER_TICK_SECONDS = _env_int("JOB_SCHEDULER_TICK_SECONDS", 60, minimum=15, maximum=3600)
 # Company career-site collection (robots.txt-compliant, same-site only).
@@ -249,6 +277,9 @@ CAREER_BROWSER_TIMEOUT_SECONDS = _env_int("CAREER_BROWSER_TIMEOUT_SECONDS", 30, 
 CAREER_BROWSER_MAX_PAGES = _env_int("CAREER_BROWSER_MAX_PAGES", 10, minimum=1, maximum=30)
 # Expired/removed jobs older than this are deleted unless a user saved them.
 JOB_RETENTION_DAYS = _env_int("JOB_RETENTION_DAYS", 180, minimum=7, maximum=3650)
+# How often the old-job cleanup checks whether to run. Whether it deletes
+# anything (and the age threshold) is set by an admin in the panel.
+JOB_MAX_AGE_SWEEP_MINUTES = _env_int("JOB_MAX_AGE_SWEEP_MINUTES", 60, minimum=5, maximum=1440)
 INGESTION_RUN_RETENTION_DAYS = _env_int("INGESTION_RUN_RETENTION_DAYS", 90, minimum=7, maximum=3650)
 # A still-active job's last_seen_at is only re-touched if it is older than
 # this, instead of on every ingestion run - every run otherwise rewrites

@@ -47,6 +47,10 @@ Configuration (``job_sources.configuration``):
                               JOB_INGESTION_MAX_JOBS_PER_SOURCE)
     fetch_details  optional  bool, default true - fetch full descriptions
                               via HiringCafe's lightweight description API
+    save_batch_size optional int 1-40: save every N jobs to the database
+                              as soon as they are scraped (with their
+                              descriptions), then continue with the next
+                              ones; omitted/0 = save once per 40-job page
     stale_days     optional  override the expiry threshold
 """
 from __future__ import annotations
@@ -255,6 +259,16 @@ class HiringCafeConnector(JobSourceConnector):
         cleaned["max_pages"] = max_pages
 
         cleaned["fetch_details"] = bool(config.get("fetch_details", True))
+
+        save_batch_size = config.get("save_batch_size")
+        if save_batch_size not in (None, "", 0, "0"):
+            try:
+                save_batch_size = int(save_batch_size)
+            except (TypeError, ValueError) as exc:
+                raise ConnectorConfigError("save_batch_size must be an integer.") from exc
+            if not 1 <= save_batch_size <= 40:
+                raise ConnectorConfigError("save_batch_size must be between 1 and 40 (0/off = once per page).")
+            cleaned["save_batch_size"] = save_batch_size
         if config.get("stale_days") is not None:
             try:
                 stale_days = int(config["stale_days"])
@@ -279,9 +293,36 @@ class HiringCafeConnector(JobSourceConnector):
             state["defaultToUserLocation"] = False
         return state
 
+    @staticmethod
+    def _apply_recency_to_url(url: str, config: dict[str, Any]) -> str:
+        """Make a pasted link's own date filter cover the chosen recency window.
+
+        With no explicit window (days 0 and no minutes) the link is returned
+        unchanged. Otherwise the link's ``searchState.dateFetchedPastNDays``
+        is set to the smallest HiringCafe bucket covering the window, so the
+        server-side search matches it; the exact cutoff is still applied
+        per job locally.
+        """
+        minutes = config.get("minutes")
+        days = max(1, -(-int(minutes) // 1440)) if minutes else int(config.get("days") or 0)
+        bucket = _map_recent_days(days)
+        if bucket == -1:
+            return url
+        parsed = urlparse(url)
+        query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        try:
+            state = json.loads(query["searchState"]) if query.get("searchState") else {}
+        except (ValueError, json.JSONDecodeError):
+            return url  # unknown shape - leave the link alone
+        if not isinstance(state, dict):
+            return url
+        state["dateFetchedPastNDays"] = bucket
+        query["searchState"] = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+        return urlunparse(parsed._replace(query=urlencode(query)))
+
     def endpoint(self, config: dict[str, Any]) -> str:
         if config.get("url"):
-            return config["url"]
+            return self._apply_recency_to_url(config["url"], config)
         state = self._search_state(config)
         if not state:
             return CLASSIC_URL
@@ -536,8 +577,19 @@ class HiringCafeConnector(JobSourceConnector):
             # that fails partway (e.g. exhausts its 429 retries on page 40)
             # has already saved everything through page 39, instead of
             # losing the whole run's work because nothing was persisted yet.
-            if fetch_details:
-                for index, hit in enumerate(page_hits):
+            # save_batch_size N > 0: hand every N fully-detailed jobs to
+            # on_batch (i.e. save them to the database) before scraping the
+            # next ones, instead of once per 40-job page.
+            batch_size = config.get("save_batch_size") or 0
+            pending: list[dict[str, Any]] = []
+
+            def _flush() -> None:
+                if on_batch is not None and pending:
+                    on_batch(list(pending))
+                pending.clear()
+
+            for index, hit in enumerate(page_hits):
+                if fetch_details:
                     if str(hit.get("requisition_id")) not in known_detailed:
                         detail = self._fetch_description(hit)
                         if detail:
@@ -546,15 +598,17 @@ class HiringCafeConnector(JobSourceConnector):
                                     hit[key] = {**hit[key], **value}
                                 else:
                                     hit[key] = value
-                    if on_progress is not None:
-                        on_progress(
-                            len(results) + index + 1,
-                            f"Page {page}: fetching full descriptions {index + 1}/{len(page_hits)}",
-                        )
+                results.append(hit)
+                pending.append(hit)
+                if batch_size and len(pending) >= batch_size:
+                    _flush()
+                if fetch_details and on_progress is not None:
+                    on_progress(
+                        len(results),
+                        f"Page {page}: fetching full descriptions {index + 1}/{len(page_hits)}",
+                    )
+            _flush()  # the rest of the page (or the whole page when batching is off)
 
-            results.extend(page_hits)
-            if on_batch is not None and page_hits:
-                on_batch(page_hits)
             if on_progress is not None:
                 on_progress(len(results), None)
 

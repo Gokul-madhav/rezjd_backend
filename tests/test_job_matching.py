@@ -203,4 +203,43 @@ def test_input_version_changes_with_profile_job_and_weights(monkeypatch):
 
 
 def test_algorithm_version_is_exposed():
-    assert compute_match(profile(), job()).algorithm_version == ALGORITHM_VERSION == "v1"
+    assert compute_match(profile(), job()).algorithm_version == ALGORITHM_VERSION == "v2"
+
+
+# ---------------------------------------------------------------------------
+# v2: unrelated jobs must not score high on experience/location alone
+# ---------------------------------------------------------------------------
+
+def _dev_profile():
+    return profile(skills=["Python", "React", "SQL"], target_roles=["Software Developer"],
+                   years_of_experience=3, preferred_workplace_types=[], preferred_locations=["Chennai"])
+
+
+def _local_job(title, skills=()):
+    return job(title=title, required_skills=list(skills), description_text=None,
+               experience_min_years=2, workplace_type="onsite", location="Chennai, India")
+
+
+@pytest.mark.parametrize("title", ["Mechanical Engineer", "Sales Engineer", "Store Manager",
+                                   "Civil Site Engineer", "Business Development Executive"])
+def test_unrelated_job_is_a_low_match_even_when_experience_and_location_fit(title):
+    result = compute_match(_dev_profile(), _local_job(title))
+    assert result.label == "low", (title, result.score)
+    assert result.score < 35
+
+
+@pytest.mark.parametrize("title,skills", [("Senior Software Engineer", ()), ("Backend Developer", ("Python", "SQL")),
+                                          ("Software Development Engineer", ())])
+def test_related_job_still_scores_well(title, skills):
+    assert compute_match(_dev_profile(), _local_job(title, skills)).score >= 75
+
+
+def test_same_field_titles_count_as_related():
+    from app.services.jobs.matching_service import role_similarity
+    assert role_similarity("Software Developer", "Full Stack Engineer") >= 0.6
+    assert role_similarity("Software Engineer", "Sales Engineer") < 0.3
+
+
+def test_role_keywords_skip_generic_and_level_words():
+    from app.services.jobs.matching_service import role_keywords
+    assert role_keywords(["Senior Software Engineer", "Data Analyst"]) == {"software", "data"}

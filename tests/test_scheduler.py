@@ -366,3 +366,66 @@ def test_admin_hide_source_jobs_bulk_endpoint(client, auth_as, sql_engine, db_se
     assert resp.status_code == 200
     assert resp.json()["jobs_affected"] == 2
     assert client.get("/api/v1/admin/jobs", params={"hidden": "true"}).json()["total"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Old-job cleanup API
+# ---------------------------------------------------------------------------
+
+def test_job_cleanup_endpoints_require_admin(client, auth_as, sql_engine):
+    auth_as("plain", "plain@example.com")
+    assert client.get("/api/v1/admin/job-cleanup").status_code == 403
+    assert client.patch("/api/v1/admin/job-cleanup", json={"enabled": True}).status_code == 403
+    assert client.post("/api/v1/admin/job-cleanup/run", json={"max_age_days": 7}).status_code == 403
+
+
+def test_job_cleanup_settings_default_off_and_update(client, auth_as, sql_engine):
+    auth_as("admin-1", "admin@example.com", admin=True)
+    data = client.get("/api/v1/admin/job-cleanup").json()
+    assert data["enabled"] is False and data["max_age_days"] == 7
+    assert data["eligible_count"] == 0 and data["total_jobs"] == 0
+
+    resp = client.patch("/api/v1/admin/job-cleanup", json={"enabled": True, "max_age_days": 30})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["enabled"] is True and resp.json()["max_age_days"] == 30
+    assert client.patch("/api/v1/admin/job-cleanup", json={"max_age_days": 0}).status_code == 422
+
+
+def test_job_cleanup_preview_and_run(client, auth_as, sql_engine, db_session, monkeypatch):
+    from app.routers import admin_jobs
+
+    src = _gh_source(db_session)
+    handler, _ = gh_handler([[gh_job(1), gh_job(2, title="PM")]])
+    from app.services.jobs.ingestion_service import run_ingestion
+    run_ingestion(db_session, src, client=mock_client(handler), now=NOW)
+    jobs = list(db_session.scalars(select(Job).order_by(Job.external_id)))
+    now = datetime.now(timezone.utc)
+    jobs[0].posted_at = now - timedelta(days=10)
+    jobs[1].posted_at = now - timedelta(days=1)
+    db_session.commit()
+
+    auth_as("admin-1", "admin@example.com", admin=True)
+    assert client.get("/api/v1/admin/job-cleanup?days=7").json()["eligible_count"] == 1
+    assert client.get("/api/v1/admin/job-cleanup?days=30").json()["eligible_count"] == 0
+
+    # Run synchronously instead of in a thread so the test can assert on it.
+    monkeypatch.setattr(admin_jobs.threading, "Thread",
+                        lambda target, args, daemon: type("T", (), {"start": lambda self: target(*args)})())
+    monkeypatch.setattr(admin_jobs, "session_scope", lambda: _Ctx(db_session))
+    resp = client.post("/api/v1/admin/job-cleanup/run", json={"max_age_days": 7})
+    assert resp.status_code == 202
+    db_session.expire_all()
+    assert [j.external_id for j in db_session.scalars(select(Job))] == [jobs[1].external_id]
+    after = client.get("/api/v1/admin/job-cleanup").json()
+    assert "Manual: deleted 1 job(s)" in after["last_summary"]
+
+
+class _Ctx:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self.db
+
+    def __exit__(self, *exc):
+        return False

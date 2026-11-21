@@ -19,15 +19,18 @@ Caveats (documented, not solved here):
 from __future__ import annotations
 
 import logging
+import threading
 
 from app import config
 from app.db.job_models import SCHEDULER_SETTING_ID, SchedulerSetting
 from app.db.session import session_scope
 from app.services.jobs.ingestion_service import (
     advance_schedule,
+    delete_jobs_older_than,
     due_sources,
     purge_old_records,
     run_ingestion,
+    source_is_runnable,
     utcnow,
 )
 
@@ -49,8 +52,13 @@ def get_or_create_settings(db) -> SchedulerSetting:
 def run_sources(db, sources, *, trigger: str, default_interval_minutes: int, now=None) -> dict:
     """Ingest each given source once, advancing its schedule; never raises."""
     now = now or utcnow()
-    summary = {"sources_run": 0, "sources_failed": 0, "created": 0, "updated": 0}
+    summary = {"sources_run": 0, "sources_failed": 0, "sources_skipped": 0, "created": 0, "updated": 0}
     for source in sources:
+        runnable, _reason = source_is_runnable(source, now)
+        if not runnable or source.source_status == "blocked":
+            # Blocked / cooling down: never re-request a site that said no.
+            summary["sources_skipped"] += 1
+            continue
         try:
             run = run_ingestion(db, source, trigger=trigger)
         except Exception as exc:  # noqa: BLE001 - one source's failure must not stop the others
@@ -105,6 +113,44 @@ def _tick() -> None:
         logger.exception("Scheduler tick failed")
 
 
+_cleanup_lock = threading.Lock()
+
+
+def run_job_cleanup(db, *, days: int, trigger: str) -> int | None:
+    """Delete jobs older than ``days`` (unless saved) and record the result on
+    the settings row. Returns the count, or None if a cleanup is already running."""
+    if not _cleanup_lock.acquire(blocking=False):
+        return None
+    try:
+        now = utcnow()
+        try:
+            deleted = delete_jobs_older_than(db, days, now)
+            summary = f"{trigger}: deleted {deleted} job(s) older than {days} day(s)."
+        except Exception:
+            db.rollback()
+            logger.exception("Job cleanup failed")
+            deleted, summary = 0, f"{trigger}: failed - see server log."
+        settings = get_or_create_settings(db)
+        settings.cleanup_last_run_at = now
+        settings.cleanup_last_summary = summary[:500]
+        db.commit()
+        return deleted
+    finally:
+        _cleanup_lock.release()
+
+
+def _sweep_old_jobs() -> None:
+    """Automatic cleanup: runs on its own timer (independent of scraping) and
+    only deletes anything when an admin has turned auto-cleanup on."""
+    try:
+        with session_scope() as db:
+            settings = get_or_create_settings(db)
+            if settings.cleanup_enabled:
+                run_job_cleanup(db, days=settings.cleanup_max_age_days, trigger="Automatic")
+    except Exception:  # noqa: BLE001 - never crash the scheduler loop
+        logger.exception("Old-job sweep failed")
+
+
 def start() -> None:
     """Start the background tick loop. Safe to call multiple times (no-op if already running)."""
     global _scheduler
@@ -116,6 +162,10 @@ def start() -> None:
     _scheduler.add_job(
         _tick, "interval", seconds=config.JOB_SCHEDULER_TICK_SECONDS,
         id="job_ingestion_tick", max_instances=1, coalesce=True,
+    )
+    _scheduler.add_job(
+        _sweep_old_jobs, "interval", minutes=config.JOB_MAX_AGE_SWEEP_MINUTES,
+        id="old_job_sweep", max_instances=1, coalesce=True,
     )
     _scheduler.start()
     logger.info("Job scheduler started (tick every %ss)", config.JOB_SCHEDULER_TICK_SECONDS)

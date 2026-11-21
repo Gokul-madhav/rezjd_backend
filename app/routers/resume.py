@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from app import config
+from app.ai.engine import AIContext
 from app.auth import AuthUser, get_current_user
 from app.deps import get_optional_db, get_or_create_db_user
 from app.models import (
@@ -23,8 +24,10 @@ from app.services.gpt_service import (
     calculate_updated_scores,
     generate_latex_resume,
     repair_latex,
+    resume_integrity_warnings,
 )
 from app.services.latex_compiler import compile_latex
+from app.services.suggestions import link_to_version
 from app.services.templates import list_templates
 
 logger = logging.getLogger(__name__)
@@ -61,19 +64,30 @@ async def generate_resume(
     if not payload.resume_text.strip():
         raise HTTPException(status_code=400, detail="resume_text is empty.")
 
+    # Only suggestions the user approved enter the resume. The list is the
+    # client's accepted set; anything still marked rejected or awaiting
+    # clarification is dropped here as a second line of defence.
+    approved = [
+        s for s in payload.accepted_suggestions
+        if s.status not in ("rejected", "needs_clarification")
+    ]
+    ctx = AIContext(uid=user.uid, workflow_id=payload.operation_id)
     try:
         latex_task = asyncio.to_thread(
             generate_latex_resume,
             payload.resume_text,
-            payload.accepted_suggestions,
+            approved,
             payload.template_id,
             payload.target_pages,
+            ctx,
         )
         scores_task = asyncio.to_thread(
             calculate_updated_scores,
             payload.resume_text,
             payload.jd_text,
-            payload.accepted_suggestions,
+            approved,
+            payload.analysis_breakdown,
+            ctx,
         )
         latex, scores = await asyncio.gather(latex_task, scores_task)
     except HTTPException:
@@ -110,6 +124,15 @@ async def generate_resume(
                 job_match_score=scores["updated_match_score"],
                 target_pages=payload.target_pages,
             )
+            if payload.operation_id:
+                try:
+                    link_to_version(
+                        db, db_user, payload.operation_id,
+                        persisted.get("resume_id"), persisted.get("resume_version_id"),
+                    )
+                except Exception:
+                    db.rollback()
+                    logger.debug("Could not link suggestions to the new version", exc_info=True)
         except ResumeNotFoundError:
             db.rollback()
             warning = (
@@ -131,7 +154,14 @@ async def generate_resume(
                 "Resume Library. Your LaTeX and PDF are unaffected; do not regenerate."
             )
 
+    try:
+        integrity = resume_integrity_warnings(latex, payload.resume_text, approved)
+    except Exception:
+        logger.debug("Integrity check failed", exc_info=True)
+        integrity = []
+
     return GenerateResumeResponse(
+        integrity_warnings=integrity,
         latex_source=latex,
         updated_ats_score=scores["updated_ats_score"],
         updated_match_score=scores["updated_match_score"],

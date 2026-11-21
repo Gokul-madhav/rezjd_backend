@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -23,6 +24,9 @@ from app.db.session import session_scope
 from app.deps import get_db
 from app.rate_limit import user_rate_limit
 from app.schemas.jobs import (
+    JobCleanupOut,
+    JobCleanupRun,
+    JobCleanupUpdate,
     AdminJobListResponse,
     AdminJobOut,
     CareerSitePreviewJob,
@@ -38,20 +42,25 @@ from app.schemas.jobs import (
 )
 from app.services import scheduler as scheduler_service
 from app.services.jobs.base_connector import ConnectorConfigError, ConnectorFetchError
-from app.services.jobs.career_site_connector import collect_career_site
+from app.services.jobs.career_site_connector import collect_career_site, detect_ats
+from app.services.jobs.failure_classifier import HUMAN_LABELS, classify_exception
+from app.services.jobs.safe_fetch import FetchBlocked, PoliteCrawler, UnsafeURL, validate_public_url
 from app.services.jobs.ingestion_service import (
     IngestionInProgress,
     advance_schedule,
+    count_jobs_older_than,
     create_source,
     delete_job,
     delete_source,
+    reset_source_health,
     run_ingestion,
     set_jobs_hidden_for_source,
+    source_is_runnable,
     stale_days_for,
     start_run,
     utcnow,
 )
-from app.services.jobs.source_registry import get_connector, supported_providers
+from app.services.jobs.source_registry import PROVIDER_INFO, get_connector, supported_providers
 
 logger = logging.getLogger(__name__)
 
@@ -72,12 +81,143 @@ def _source_out(db: Session, source: JobSource, counts: Optional[dict] = None) -
         c = (row[0] or 0, row[1] or 0, row[2] or 0)
     out.total_jobs, out.active_jobs, out.hidden_jobs = int(c[0]), int(c[1]), int(c[2])
     out.stale_days = stale_days_for(source)
+    out.needs_manual_intervention = source.source_status == "blocked"
+    # Internal bookkeeping (HTTP validators) is not configuration to display.
+    out.configuration = {k: v for k, v in (out.configuration or {}).items() if not k.startswith("_")}
+    return out
+
+
+def _run_out(run: JobIngestionRun, source_name: Optional[str] = None) -> IngestionRunOut:
+    out = IngestionRunOut.model_validate(run)
+    out.source_name = source_name
+    if run.completed_at and run.started_at:
+        out.duration_seconds = round((run.completed_at - run.started_at).total_seconds(), 1)
     return out
 
 
 @router.get("/job-sources/providers")
 def list_providers(_: AuthUser = Depends(require_admin)) -> dict:
-    return {"providers": supported_providers()}
+    return {"providers": supported_providers(), "info": PROVIDER_INFO}
+
+
+class DetectRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=1000)
+
+
+@router.post("/job-sources/detect")
+def detect_source(
+    payload: DetectRequest,
+    _: AuthUser = Depends(require_admin),
+    __: None = Depends(user_rate_limit("career_preview", 10)),
+) -> dict:
+    """Identify the ATS behind a career URL from evidence, without saving anything.
+
+    Evidence is the URL itself or an ATS reference found in the page HTML.
+    When nothing is found the source is reported as unknown - it is never
+    guessed from how a page looks.
+    """
+    try:
+        url = validate_public_url(payload.url)
+    except UnsafeURL as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    found = detect_ats(url)
+    evidence = "url"
+    note = None
+    if found is None:
+        try:
+            crawler = PoliteCrawler()
+            page = crawler.get(url)
+            found = detect_ats(page.url, page.text)
+            evidence = "page_html"
+        except (FetchBlocked, UnsafeURL) as exc:
+            return {
+                "detected": False, "provider": None, "identifier": None, "evidence": None,
+                "failure_class": classify_exception(exc).value, "note": str(exc)[:500],
+            }
+    if found is None:
+        return {
+            "detected": False, "provider": None, "identifier": None, "evidence": None,
+            "failure_class": None,
+            "note": "No supported ATS was identified. Add it as a career site, or configure a connector manually.",
+        }
+    provider, identifier = found
+    id_field = {"greenhouse": "board_token", "lever": "site", "ashby": "board",
+                "smartrecruiters": "company_id"}.get(provider)
+    return {
+        "detected": True, "provider": provider, "identifier": identifier, "evidence": evidence,
+        "suggested_configuration": {id_field: identifier} if id_field else {},
+        "failure_class": None, "note": note,
+    }
+
+
+@router.get("/job-sources/health")
+def sources_health(_: AuthUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    """Ingestion monitoring across every source."""
+    now = utcnow()
+    sources = list(db.scalars(select(JobSource)))
+    enabled = [s for s in sources if s.is_enabled]
+    cooling = [s for s in enabled if s.source_status == "temporarily_unavailable"]
+    blocked = [s for s in enabled if s.source_status == "blocked"]
+    since = now - timedelta(days=7)
+    runs = db.execute(
+        select(
+            func.count(),
+            func.sum(case((JobIngestionRun.status == "failed", 1), else_=0)),
+            func.sum(JobIngestionRun.records_fetched), func.sum(JobIngestionRun.records_created),
+            func.sum(JobIngestionRun.records_updated), func.sum(JobIngestionRun.records_skipped),
+            func.sum(JobIngestionRun.error_count),
+        ).where(JobIngestionRun.started_at >= since)
+    ).one()
+    durations = [
+        (completed - started).total_seconds()
+        for started, completed in db.execute(
+            select(JobIngestionRun.started_at, JobIngestionRun.completed_at)
+            .where(JobIngestionRun.started_at >= since, JobIngestionRun.completed_at.is_not(None))
+            .limit(2000)
+        )
+    ]
+    by_class = dict(db.execute(
+        select(JobIngestionRun.failure_class, func.count())
+        .where(JobIngestionRun.started_at >= since, JobIngestionRun.failure_class.is_not(None))
+        .group_by(JobIngestionRun.failure_class)
+    ).all())
+    return {
+        "total_sources": len(sources),
+        "enabled_sources": len(enabled),
+        "healthy_sources": len([s for s in enabled if s.source_status == "active"]),
+        "cooling_down_sources": len(cooling),
+        "blocked_sources": len(blocked),
+        "needs_manual_intervention": [
+            {"id": s.id, "name": s.name, "provider": s.provider,
+             "failure_class": s.last_failure_class, "last_failure_at": s.last_failure_at,
+             "summary": (s.last_error_summary or "")[:300]}
+            for s in blocked
+        ],
+        "last_successful_run_at": max((s.last_successful_at for s in sources if s.last_successful_at), default=None),
+        "last_attempted_run_at": max((s.last_attempted_at for s in sources if s.last_attempted_at), default=None),
+        "last_7_days": {
+            "runs": int(runs[0] or 0), "failed_runs": int(runs[1] or 0),
+            "jobs_fetched": int(runs[2] or 0), "jobs_created": int(runs[3] or 0),
+            "jobs_updated": int(runs[4] or 0), "duplicates_skipped": int(runs[5] or 0),
+            "errors": int(runs[6] or 0),
+            "average_duration_seconds": round(sum(durations) / len(durations), 1) if durations else None,
+            "outcomes": by_class,
+        },
+        "failure_labels": {fc.value: label for fc, label in HUMAN_LABELS.items()},
+        "checked_at": now,
+    }
+
+
+@router.post("/job-sources/{source_id}/reset-health", response_model=JobSourceOut)
+def reset_health(
+    source_id: UUID, admin: AuthUser = Depends(require_admin), db: Session = Depends(get_db)
+):
+    """Manual intervention: clear a cooldown / blocked state so the source may be tried again."""
+    source = db.get(JobSource, source_id)
+    if source is None:
+        raise HTTPException(status_code=404, detail="Job source not found.")
+    logger.info("Admin %s reset health for source %s", admin.uid, source_id)
+    return _source_out(db, reset_source_health(db, source))
 
 
 @router.get("/job-sources", response_model=list[JobSourceOut])
@@ -202,14 +342,16 @@ def trigger_ingestion(
         raise HTTPException(status_code=404, detail="Job source not found.")
     if not source.is_enabled:
         raise HTTPException(status_code=409, detail="Enable the source before ingesting.")
+    runnable, reason = source_is_runnable(source)
+    if not runnable:
+        # A site that refused or rate-limited us is not re-requested on demand.
+        raise HTTPException(status_code=409, detail=reason + " Reset its health to retry sooner.")
     try:
         run = start_run(db, source, "admin")
     except IngestionInProgress as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     threading.Thread(target=_background_ingest, args=(source.id, run.id), daemon=True).start()
-    out = IngestionRunOut.model_validate(run)
-    out.source_name = source.name
-    return out
+    return _run_out(run, source.name)
 
 
 @router.post("/career-sites/preview", response_model=CareerSitePreviewOut)
@@ -248,18 +390,19 @@ def preview_career_site(
 def list_runs(
     source_id: Optional[UUID] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    failed_only: bool = Query(default=False),
     _: AuthUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     stmt = select(JobIngestionRun, JobSource.name).join(JobSource, JobSource.id == JobIngestionRun.source_id)
     if source_id:
         stmt = stmt.where(JobIngestionRun.source_id == source_id)
-    out = []
-    for run, name in db.execute(stmt.order_by(JobIngestionRun.started_at.desc()).limit(limit)):
-        item = IngestionRunOut.model_validate(run)
-        item.source_name = name
-        out.append(item)
-    return out
+    if failed_only:
+        stmt = stmt.where(JobIngestionRun.status.in_(("failed", "partial")))
+    return [
+        _run_out(run, name)
+        for run, name in db.execute(stmt.order_by(JobIngestionRun.started_at.desc()).limit(limit))
+    ]
 
 
 @router.get("/job-health")
@@ -318,6 +461,65 @@ def _background_run_all() -> None:
                 db.commit()
     except Exception:
         logger.exception("Manual 'run all sources now' failed")
+
+
+# ---------------------------------------------------------------------------
+# Old-job cleanup: manual "delete now" plus the automatic on/off + age.
+# ---------------------------------------------------------------------------
+
+def _cleanup_out(db: Session, settings: SchedulerSetting, days: Optional[int] = None) -> JobCleanupOut:
+    days = days or settings.cleanup_max_age_days
+    return JobCleanupOut(
+        enabled=settings.cleanup_enabled,
+        max_age_days=settings.cleanup_max_age_days,
+        sweep_minutes=config.JOB_MAX_AGE_SWEEP_MINUTES,
+        last_run_at=settings.cleanup_last_run_at,
+        last_summary=settings.cleanup_last_summary,
+        running=scheduler_service._cleanup_lock.locked(),
+        eligible_count=count_jobs_older_than(db, days),
+        total_jobs=db.scalar(select(func.count()).select_from(Job)) or 0,
+    )
+
+
+@router.get("/job-cleanup", response_model=JobCleanupOut)
+def get_job_cleanup(
+    days: Optional[int] = Query(default=None, ge=1, le=3650),
+    _: AuthUser = Depends(require_admin), db: Session = Depends(get_db),
+):
+    """Cleanup settings, plus how many jobs ``days`` (default: the saved age) would delete."""
+    return _cleanup_out(db, scheduler_service.get_or_create_settings(db), days)
+
+
+@router.patch("/job-cleanup", response_model=JobCleanupOut)
+def update_job_cleanup(
+    payload: JobCleanupUpdate, _: AuthUser = Depends(require_admin), db: Session = Depends(get_db)
+):
+    settings = scheduler_service.get_or_create_settings(db)
+    data = payload.model_dump(exclude_unset=True)
+    if data.get("enabled") is not None:
+        settings.cleanup_enabled = data["enabled"]
+    if data.get("max_age_days") is not None:
+        settings.cleanup_max_age_days = data["max_age_days"]
+    db.commit()
+    db.refresh(settings)
+    return _cleanup_out(db, settings)
+
+
+def _background_cleanup(days: int) -> None:
+    try:
+        with session_scope() as db:
+            scheduler_service.run_job_cleanup(db, days=days, trigger="Manual")
+    except Exception:
+        logger.exception("Manual job cleanup failed")
+
+
+@router.post("/job-cleanup/run", status_code=status.HTTP_202_ACCEPTED)
+def run_job_cleanup_now(payload: JobCleanupRun, _: AuthUser = Depends(require_admin)) -> dict:
+    """Delete jobs older than ``max_age_days`` now (saved jobs kept), in the background."""
+    if scheduler_service._cleanup_lock.locked():
+        raise HTTPException(status_code=409, detail="A cleanup is already running.")
+    threading.Thread(target=_background_cleanup, args=(payload.max_age_days,), daemon=True).start()
+    return {"status": "started"}
 
 
 @router.post("/scheduler/run-now", status_code=status.HTTP_202_ACCEPTED)

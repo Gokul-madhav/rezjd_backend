@@ -42,6 +42,7 @@ from app.services.jobs.ingestion_service import (
     enabled_sources,
     purge_old_records,
     run_ingestion,
+    source_is_runnable,
 )
 
 logger = logging.getLogger("ingest_jobs")
@@ -102,6 +103,12 @@ def cmd_run(args) -> int:
             return 0
         for source in sources:
             print(f"-> {source.provider}:{source.name} ...", flush=True)
+            # Circuit breaker: a source that is blocked or cooling down is
+            # left alone, and never counts as a failure of this invocation.
+            runnable, reason = source_is_runnable(source)
+            if not runnable or source.source_status == "blocked":
+                print(f"   skipped: {reason or 'blocked - reset its health in Admin > Source health'}")
+                continue
             try:
                 run = run_ingestion(db, source, trigger=args.trigger)
             except IngestionInProgress as exc:

@@ -7,6 +7,7 @@ payment-success flag.
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 import uuid
@@ -16,6 +17,8 @@ from typing import Any, Optional
 
 from app import config
 from app.services.db import Database, StoreUnavailable, get_database
+
+logger = logging.getLogger(__name__)
 
 _OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _EMAIL_KEY_RE = re.compile(r"[.#$\[\]/]")
@@ -446,6 +449,14 @@ class AppStore:
             else:  # pragma: no cover - catalog is validated
                 raise BillingError("Unknown product kind.")
 
+            if product.get("founding"):
+                # Founding membership: permanent flag (Career Workspace free
+                # forever) plus the date the 12-month price lock started.
+                founding = _as_dict(user.get("founding"))
+                founding.setdefault("since", now)
+                founding["lastPlan"] = product.get("id")
+                user["founding"] = founding
+
             purchases[order_id] = {
                 "product_id": product.get("id"),
                 "kind": kind,
@@ -469,6 +480,198 @@ class AppStore:
     @staticmethod
     def _today() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    # ------------------------------------------------------------------
+    # Pre-launch waitlist
+    # ------------------------------------------------------------------
+    def join_waitlist(
+        self,
+        email: str,
+        plan: str,
+        name: str = "",
+        monthly_resumes: Optional[int] = None,
+        source: str = "",
+    ) -> bool:
+        """Add or update a waitlist entry keyed by email.
+
+        Returns True when the email is new.  Re-joining keeps the original
+        join time.  A founding plan set by a verified payment is never
+        overwritten by a free signup.
+        """
+        now = _now_ms()
+        created = {"new": False}
+
+        def _update(current: Any) -> dict[str, Any]:
+            entry = _as_dict(current)
+            if not entry.get("joinedAt"):
+                created["new"] = True
+                entry["joinedAt"] = now
+            entry["email"] = email
+            if not entry.get("paid"):
+                entry["plan"] = plan
+            if name:
+                entry["name"] = name
+            if monthly_resumes is not None:
+                entry["monthlyResumes"] = monthly_resumes
+            if source:
+                entry["source"] = source
+            entry["updatedAt"] = now
+            return entry
+
+        self.db.transaction(f"waitlist/{email_key(email)}", _update)
+        if created["new"]:
+            self.bump_waitlist_stat("joined")
+        return created["new"]
+
+    def founding_since(self, uid: str) -> Optional[int]:
+        """Timestamp (ms) of the user's first founding purchase, if any."""
+        since = _as_dict(self.db.get(f"{_user_path(uid)}/founding")).get("since")
+        return _as_int(since, 0) or None
+
+    def mark_waitlist_paid(
+        self, email: str, plan: str, uid: str, order_id: str, amount: Optional[int] = None
+    ) -> None:
+        """Record a founding payment on the buyer's waitlist entry."""
+        now = _now_ms()
+        outcome = {"new": False}
+
+        def _update(current: Any) -> dict[str, Any]:
+            entry = _as_dict(current)
+            entry.setdefault("joinedAt", now)
+            entry["email"] = email
+            entry["plan"] = plan
+            entry["paid"] = True
+            entry["uid"] = uid
+            orders = _as_dict(entry.get("orders"))
+            outcome["new"] = order_id not in orders
+            if outcome["new"]:
+                orders[order_id] = {"paidAt": now, "plan": plan, "amount": _as_int(amount, 0)}
+            entry["orders"] = orders
+            entry["updatedAt"] = now
+            return entry
+
+        self.db.transaction(f"waitlist/{email_key(email)}", _update)
+        if outcome["new"]:
+            self.bump_waitlist_stat("paid", revenue=_as_int(amount, 0))
+
+    def touch_waitlist(self, email: str, name: str = "", product_id: str = "") -> None:
+        """Make sure an email is on the waitlist without changing its plan.
+
+        With ``product_id`` it also records that this email started paying.
+        """
+        now = _now_ms()
+        created = {"new": False}
+
+        def _update(current: Any) -> dict[str, Any]:
+            entry = _as_dict(current)
+            if not entry.get("joinedAt"):
+                created["new"] = True
+                entry["joinedAt"] = now
+                entry["plan"] = "undecided"
+                entry["source"] = "founding-checkout"
+            entry["email"] = email
+            if name:
+                entry["name"] = name
+            if product_id:
+                entry["checkoutPlan"] = product_id.removeprefix("founding_")
+                entry["checkoutStartedAt"] = now
+                entry["checkoutAttempts"] = _as_int(entry.get("checkoutAttempts"), 0) + 1
+            entry["updatedAt"] = now
+            return entry
+
+        self.db.transaction(f"waitlist/{email_key(email)}", _update)
+        if created["new"]:
+            self.bump_waitlist_stat("joined")
+        if product_id:
+            self.bump_waitlist_stat("checkout_started")
+
+    def record_guest_purchase(self, email: str, order_id: str, product: dict[str, Any]) -> bool:
+        """Store a verified email-only founding payment until the buyer signs in.
+
+        Idempotent per order.  Returns True the first time an order is recorded.
+        """
+        now = _now_ms()
+        outcome = {"new": False}
+
+        def _update(current: Any) -> dict[str, Any]:
+            entry = _as_dict(current)
+            pending = _as_dict(entry.get("pendingOrders"))
+            if order_id not in pending:
+                outcome["new"] = True
+                pending[order_id] = {"product": product, "paidAt": now, "claimed": False}
+            entry.setdefault("joinedAt", now)
+            entry["email"] = email
+            entry["plan"] = str(product.get("id", "")).removeprefix("founding_")
+            entry["paid"] = True
+            entry["pendingOrders"] = pending
+            entry["updatedAt"] = now
+            return entry
+
+        self.db.transaction(f"waitlist/{email_key(email)}", _update)
+        if outcome["new"]:
+            self.bump_waitlist_stat("paid", revenue=_as_int(product.get("amount"), 0))
+        return outcome["new"]
+
+    def claim_guest_purchases(self, uid: str, email: str) -> int:
+        """Grant every unclaimed email-only founding purchase to this account."""
+        path = f"waitlist/{email_key(email)}"
+        entry = _as_dict(self.db.get(path))
+        pending = _as_dict(entry.get("pendingOrders"))
+        claimed = 0
+        for order_id, item in pending.items():
+            item = _as_dict(item)
+            if item.get("claimed"):
+                continue
+            product = _as_dict(item.get("product"))
+            if not product:
+                continue
+            # apply_purchase is idempotent per order id, so a retry never double-grants.
+            self.apply_purchase(uid, order_id, product)
+            self.db.update(f"{path}/pendingOrders/{order_id}", {"claimed": True, "claimedBy": uid, "claimedAt": _now_ms()})
+            claimed += 1
+        if claimed:
+            self.db.update(path, {"uid": uid, "updatedAt": _now_ms()})
+        return claimed
+
+    # Daily waitlist funnel counters live at waitlistStats/days/{YYYY-MM-DD}/{event};
+    # unique visitors at waitlistStats/visitors/{day}/{anonymous visitor id}.
+    def bump_waitlist_stat(self, event: str, revenue: int = 0) -> None:
+        def _update(current: Any) -> dict[str, Any]:
+            day = _as_dict(current)
+            day[event] = _as_int(day.get(event), 0) + 1
+            if revenue:
+                day["revenue"] = _as_int(day.get("revenue"), 0) + int(revenue)
+            return day
+
+        try:
+            self.db.transaction(f"waitlistStats/days/{self._today()}", _update)
+        except Exception:
+            logger.warning("Waitlist stat %s not recorded", event, exc_info=True)
+
+    def record_waitlist_event(self, event: str, visitor_id: str = "") -> None:
+        self.bump_waitlist_stat(event)
+        if event == "view" and visitor_id:
+            self.db.set(f"waitlistStats/visitors/{self._today()}/{visitor_id}", True)
+
+    def get_waitlist_stats(self) -> dict[str, Any]:
+        raw = _as_dict(self.db.get("waitlistStats"))
+        return {
+            "days": {k: _as_dict(v) for k, v in _as_dict(raw.get("days")).items()},
+            "visitors": {k: list(_as_dict(v).keys()) for k, v in _as_dict(raw.get("visitors")).items()},
+        }
+
+    def founding_spots(self) -> dict[str, int]:
+        """How many of the limited founding spots are taken (one per paying email)."""
+        taken = sum(1 for e in self.list_waitlist() if e.get("paid"))
+        limit = int(config.FOUNDING_SPOTS)
+        return {"limit": limit, "taken": taken, "left": max(0, limit - taken)}
+
+    def is_founding_buyer(self, email: str) -> bool:
+        return bool(_as_dict(self.db.get(f"waitlist/{email_key(email)}")).get("paid"))
+
+    def list_waitlist(self) -> list[dict[str, Any]]:
+        entries = [_as_dict(v) for v in _as_dict(self.db.get("waitlist")).values()]
+        return sorted(entries, key=lambda e: _as_int(e.get("joinedAt"), 0))
 
     def record_visit(self, user_agent: str = "", path: str = "/") -> None:
         self.db.push(

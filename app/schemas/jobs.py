@@ -248,6 +248,13 @@ class JobSourceOut(ORM):
     stale_days: Optional[int] = None
     crawl_interval_minutes: Optional[int] = None
     next_run_at: Optional[datetime] = None
+    # Health / circuit breaker.
+    source_status: str = "active"
+    consecutive_failures: int = 0
+    last_failure_class: Optional[str] = None
+    last_failure_at: Optional[datetime] = None
+    cooldown_until: Optional[datetime] = None
+    needs_manual_intervention: bool = False
 
 
 class AdminJobOut(ORM):
@@ -293,6 +300,8 @@ class IngestionRunOut(ORM):
     error_count: int
     error_summary: Optional[str] = None
     notes: Optional[str] = None
+    failure_class: Optional[str] = None
+    duration_seconds: Optional[float] = None
 
 
 class SchedulerSettingsOut(ORM):
@@ -301,6 +310,27 @@ class SchedulerSettingsOut(ORM):
     last_run_at: Optional[datetime] = None
     last_run_status: Optional[str] = None
     last_run_summary: Optional[str] = None
+
+
+class JobCleanupOut(BaseModel):
+    enabled: bool
+    max_age_days: int
+    sweep_minutes: int
+    last_run_at: Optional[datetime] = None
+    last_summary: Optional[str] = None
+    running: bool = False
+    #: Jobs that a cleanup at max_age_days would delete right now.
+    eligible_count: int
+    total_jobs: int
+
+
+class JobCleanupUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    max_age_days: Optional[int] = Field(default=None, ge=1, le=3650)
+
+
+class JobCleanupRun(BaseModel):
+    max_age_days: int = Field(..., ge=1, le=3650)
 
 
 class SchedulerSettingsUpdate(BaseModel):

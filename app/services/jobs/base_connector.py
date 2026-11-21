@@ -144,6 +144,25 @@ class JobSourceConnector(ABC):
     #: missing from a successful fetch can be considered for staleness.
     returns_complete_listing: bool = True
 
+    def discover_jobs(self, config: dict[str, Any], *, client: Optional[httpx.Client] = None) -> list[Any]:
+        """Raw postings for a validated config (alias of ``fetch_jobs``)."""
+        return self.fetch_jobs(config, client=client)
+
+    def health_check(self, config: dict[str, Any], *, client: Optional[httpx.Client] = None) -> dict[str, Any]:
+        """Probe the source once and report a classified outcome.
+
+        Performs a real fetch, so callers rate-limit it and never use it
+        against a source that is cooling down.
+        """
+        from app.services.jobs.failure_classifier import FailureClass, classify_exception
+
+        try:
+            cleaned = self.validate_config(config)
+            records = self.fetch_jobs(cleaned, client=client)
+        except Exception as exc:  # classified, never raised to the caller
+            return {"ok": False, "failure_class": classify_exception(exc).value, "detail": str(exc)[:500]}
+        return {"ok": True, "failure_class": FailureClass.SUCCESS.value, "jobs_found": len(records)}
+
     def fetch_result(
         self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
         on_progress: Optional[Callable[[int, Optional[str]], None]] = None,
@@ -181,3 +200,6 @@ class FetchResult:
     notes: list[str]
     #: Non-secret facts to persist on the source configuration (e.g. detected ATS).
     config_updates: dict
+    #: The feed answered 304 Not Modified: nothing to upsert, and every known
+    #: job is still listed (so it must not drift towards expiry).
+    not_modified: bool = False

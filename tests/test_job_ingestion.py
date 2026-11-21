@@ -400,3 +400,87 @@ def test_run_ingestion_marks_partial_and_keeps_saved_jobs_when_a_later_page_fail
     assert "429" in run.error_summary
     job = db_session.scalar(select(Job).where(Job.external_id == "r1"))
     assert job is not None and job.description_text == "Great role."
+
+
+# ---------------------------------------------------------------------------
+# Old-job cleanup (admin-controlled)
+# ---------------------------------------------------------------------------
+
+def _enable_cleanup(db, days):
+    from app.services.scheduler import get_or_create_settings
+    settings = get_or_create_settings(db)
+    settings.cleanup_enabled = True
+    settings.cleanup_max_age_days = days
+    db.commit()
+
+
+def _seed_aged_jobs(db, gh_source):
+    handler, _ = gh_handler([[gh_job(1), gh_job(2, title="Data Engineer"), gh_job(3, title="PM"), gh_job(4, title="QA")]])
+    run_ingestion(db, gh_source, client=mock_client(handler), now=NOW)
+    jobs = {j.external_id: j for j in db.scalars(select(Job))}
+    jobs["1"].posted_at = NOW - timedelta(days=8)          # old -> deleted
+    jobs["2"].posted_at = NOW - timedelta(days=30)         # old but saved -> kept
+    jobs["3"].posted_at = NOW - timedelta(days=2)          # recent -> kept
+    jobs["4"].posted_at = None                             # no date: falls back to first_seen_at
+    jobs["4"].first_seen_at = NOW - timedelta(days=10)     # -> deleted
+    user = User(firebase_uid="saver")
+    db.add(user)
+    db.flush()
+    db.add(SavedJob(user_id=user.id, job_id=jobs["2"].id))
+    db.commit()
+
+
+def test_delete_jobs_older_than_keeps_saved_and_recent(db_session, gh_source):
+    from app.services.jobs.ingestion_service import count_jobs_older_than, delete_jobs_older_than
+
+    _seed_aged_jobs(db_session, gh_source)
+    assert count_jobs_older_than(db_session, 7, NOW) == 2
+    assert delete_jobs_older_than(db_session, 7, NOW) == 2
+    assert sorted(db_session.scalars(select(Job.external_id))) == ["2", "3"]
+
+
+def test_run_job_cleanup_records_summary(db_session, gh_source):
+    from app.services.scheduler import get_or_create_settings, run_job_cleanup
+
+    _seed_aged_jobs(db_session, gh_source)
+    assert run_job_cleanup(db_session, days=7, trigger="Manual") >= 2
+    settings = get_or_create_settings(db_session)
+    assert settings.cleanup_last_run_at is not None
+    assert "Manual: deleted" in settings.cleanup_last_summary
+
+
+def test_auto_sweep_does_nothing_while_disabled(db_session, gh_source, monkeypatch):
+    from app.services import scheduler
+
+    _seed_aged_jobs(db_session, gh_source)
+    monkeypatch.setattr(scheduler, "session_scope", lambda: _Ctx(db_session))
+    scheduler._sweep_old_jobs()
+    assert _count(db_session, Job) == 4                    # off by default: nothing deleted
+    _enable_cleanup(db_session, 7)
+    scheduler._sweep_old_jobs()
+    # The sweep uses the real clock, so every fixture job is "old" - only the saved one survives.
+    assert sorted(db_session.scalars(select(Job.external_id))) == ["2"]
+
+
+class _Ctx:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self.db
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_ingestion_skips_old_jobs_only_when_cleanup_enabled(db_session, gh_source):
+    handler, _ = gh_handler([[gh_job(1)]])               # fixture job posted ~24 days before NOW
+    run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    assert _count(db_session, Job) == 1                    # cleanup off: saved normally
+    db_session.execute(Job.__table__.delete())
+    db_session.commit()
+    _enable_cleanup(db_session, 7)
+    handler, _ = gh_handler([[gh_job(1)]])
+    run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
+    assert _count(db_session, Job) == 0
+    assert run.records_skipped == 1

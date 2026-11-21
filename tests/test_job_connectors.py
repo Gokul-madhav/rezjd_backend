@@ -23,7 +23,9 @@ LV = LeverConnector()
 # Registry and config validation
 # ---------------------------------------------------------------------------
 def test_registry_only_exposes_permitted_connectors():
-    assert supported_providers() == ["career_site", "greenhouse", "hiringcafe", "lever"]
+    assert supported_providers() == [
+        "ashby", "career_site", "greenhouse", "hiringcafe", "lever", "smartrecruiters",
+    ]
     for name in ("linkedin", "indeed", "naukri"):
         with pytest.raises(ConnectorConfigError):
             get_connector(name)

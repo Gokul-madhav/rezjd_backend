@@ -12,22 +12,25 @@ import uuid
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, union
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app import config
-from app.db.job_models import Job, JobMatch, JobPreference, Notification, SavedJob
+from app.db.job_models import Job, JobMatch, JobPreference, JobSkill, Notification, SavedJob
 from app.db.models import CareerProfile, Experience, Project, Skill, User, UserSkill
 from app.services.jobs.matching_service import (
     ALGORITHM_VERSION,
     JobInput,
     MatchResult,
     ProfileInput,
+    DESCRIPTION_SCORE_CHARS,
     compute_match,
     freshness,
     input_version,
     label_for,
+    role_keywords,
 )
 from app.services.jobs.normalization import normalize_key
 
@@ -161,6 +164,80 @@ def _age_days(job: Job, now: datetime) -> Optional[float]:
     return (now - ref).total_seconds() / 86400
 
 
+# Spelling variants so a "Frontend" target also finds "Front-End" / "Front End" titles.
+_KEYWORD_VARIANTS = {
+    "frontend": ("front-end", "front end"), "backend": ("back-end", "back end"),
+    "fullstack": ("full-stack", "full stack"), "devops": ("dev ops",),
+}
+_DISCOVERY_CANDIDATES = 50
+_FULL_SCORE_BUFFER = 40
+
+
+def _load_description_prefixes(db: Session, jobs: list[Job]) -> None:
+    """Fetch just the scored prefix of each description in one query.
+
+    Set as a committed (read-only) value so it is never written back.
+    """
+    if not jobs:
+        return
+    rows = db.execute(
+        select(Job.id, func.substr(Job.description_text, 1, DESCRIPTION_SCORE_CHARS))
+        .where(Job.id.in_([j.id for j in jobs]))
+    ).all()
+    by_id = dict(rows)
+    for job in jobs:
+        set_committed_value(job, "description_text", by_id.get(job.id))
+
+
+def _candidate_jobs(db: Session, user: User, profile: ProfileInput, prefs: Optional[JobPreference]) -> list[Job]:
+    """Newest jobs that are plausibly relevant, instead of just the newest jobs.
+
+    Three pools, each newest-first: jobs whose title contains a distinctive
+    word from the user's roles, jobs tagged with one of the user's skills, and
+    a small slice of the very latest jobs (for discovery). With thousands of
+    jobs across every field, the plain newest-N would be mostly unrelated and
+    relevant listings just outside that window would never be scored.
+    """
+    # Descriptions are left out here: reading them is by far the slowest part
+    # (Postgres has to load each one from TOAST storage). recommend() fetches
+    # them only for the few jobs that can actually be shown.
+    filters = [Job.status == "active", Job.is_hidden.is_(False)]
+    if prefs and prefs.preferred_employment_types:
+        filters.append(
+            (Job.employment_type.in_(prefs.preferred_employment_types)) | (Job.employment_type.is_(None))
+        )
+    newest = (Job.posted_at.desc().nulls_last(), Job.first_seen_at.desc())
+    limit = config.JOB_RECOMMEND_CANDIDATES
+
+    def pool(*extra, n: int):
+        return select(Job.id).where(*filters, *extra).order_by(*newest).limit(n)
+
+    words = role_keywords(profile.target_roles + ([profile.current_title] if profile.current_title else [])
+                          + profile.past_titles[:3])
+    patterns = set()
+    for w in words:
+        patterns.add(w)
+        patterns.update(_KEYWORD_VARIANTS.get(w, ()))
+    skill_ids = select(UserSkill.skill_id).where(UserSkill.user_id == user.id)
+    pools = [
+        pool(Job.id.in_(select(JobSkill.job_id).where(JobSkill.skill_id.in_(skill_ids))), n=limit),
+        # Always a few of the very latest jobs (for discovery). With an empty
+        # profile the skill pool is empty too, so allow the full limit then.
+        pool(n=_DISCOVERY_CANDIDATES if (patterns or profile.skills) else limit),
+    ]
+    if patterns:
+        pools.insert(0, pool(or_(*[Job.title.ilike(f"%{p}%") for p in sorted(patterns)]), n=limit))
+
+    # One round trip for all pools (each Supabase round trip is the slow part,
+    # not the query), then one to load the rows.
+    ids = union(*[p.subquery().select() for p in pools]) if len(pools) > 1 else pools[0]
+    return list(db.scalars(
+        select(Job)
+        .options(defer(Job.description), defer(Job.description_text), selectinload(Job.source))
+        .where(Job.id.in_(select(ids.subquery().c.id)))
+    ))
+
+
 def recommend(
     db: Session, user: User, *, limit: int = 20, offset: int = 0, min_score: int = 0,
 ) -> tuple[list[tuple[Job, JobMatch, float, str]], int, ProfileInput]:
@@ -169,25 +246,30 @@ def recommend(
     prefs = get_preferences(db, user)
     excluded = {normalize_key(c, company=True) for c in (prefs.excluded_companies if prefs else []) if c}
 
-    stmt = (
-        select(Job).options(defer(Job.description), selectinload(Job.source))
-        .where(Job.status == "active", Job.is_hidden.is_(False))
-        .order_by(Job.posted_at.desc().nulls_last(), Job.first_seen_at.desc())
-        .limit(config.JOB_RECOMMEND_CANDIDATES)
-    )
-    if prefs and prefs.preferred_employment_types:
-        stmt = stmt.where(
-            (Job.employment_type.in_(prefs.preferred_employment_types)) | (Job.employment_type.is_(None))
-        )
-    candidates = [j for j in db.scalars(stmt) if j.normalized_company_key not in excluded]
-    matches = match_jobs(db, user, candidates, profile)
-    saved_ids = set(db.scalars(select(SavedJob.job_id).where(SavedJob.user_id == user.id)))
-
+    candidates = [
+        j for j in _candidate_jobs(db, user, profile, prefs) if j.normalized_company_key not in excluded
+    ]
     now = datetime.now(timezone.utc)
     w_match, w_fresh = config.JOB_RECOMMEND_MATCH_WEIGHT, config.JOB_RECOMMEND_FRESHNESS_WEIGHT
+
+    # Pass 1 - quick score of every candidate without its description (the
+    # description is only 10% of the score and is slow to load).
+    quick: dict[uuid.UUID, int] = {
+        j.id: compute_match(profile, JobInput.from_job(j, include_description=False)).score for j in candidates
+    }
+    candidates.sort(key=lambda j: -((quick[j.id] / 100) * w_match + freshness(_age_days(j, now)) * w_fresh))
+    # Pass 2 - full, persisted score (with description) only for jobs that can
+    # appear on this page, plus a buffer for duplicates and min_score drops.
+    full_n = min(len(candidates), offset + limit + _FULL_SCORE_BUFFER)
+    top = candidates[:full_n]
+    _load_description_prefixes(db, top)
+    matches = match_jobs(db, user, top, profile)
+    rest_total = sum(1 for j in candidates[full_n:] if quick[j.id] >= min_score)
+    saved_ids = set(db.scalars(select(SavedJob.job_id).where(SavedJob.user_id == user.id)))
+
     ranked: list[tuple[Job, JobMatch, float, str]] = []
     seen_keys: set[tuple[str, str]] = set()
-    for job in candidates:
+    for job in top:
         match = matches.get(job.id)
         if match is None or match.match_score < min_score:
             continue
@@ -201,7 +283,7 @@ def recommend(
             rank -= 0.05  # already saved: keep, but favour new discoveries
         ranked.append((job, match, round(rank, 4), _reason(match, fresh)))
     ranked.sort(key=lambda r: (-r[2], -r[1].match_score, str(r[0].id)))
-    return ranked[offset:offset + limit], len(ranked), profile
+    return ranked[offset:offset + limit], len(ranked) + rest_total, profile
 
 
 def _reason(match: JobMatch, fresh: float) -> str:

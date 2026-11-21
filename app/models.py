@@ -6,10 +6,10 @@ and job descriptions.
 """
 from __future__ import annotations
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from app import config
 from app.services.templates import TEMPLATES
@@ -33,11 +33,26 @@ class AnalyzeResponse(BaseModel):
     resume_summary: str = Field(..., max_length=8_000)
     jd_summary: str = Field(..., max_length=8_000)
 
+    # Resume Intelligence detail. All optional so older cached results and
+    # clients keep working. ``breakdown`` holds the rubric sub-scores that
+    # sum to the two headline scores; ``measured`` lists the items computed
+    # by code rather than judged by the model.
+    breakdown: Optional[Dict[str, Any]] = None
+    matched_skills: List[str] = Field(default_factory=list, max_length=80)
+    missing_skills: List[str] = Field(default_factory=list, max_length=80)
+    keyword_coverage: Optional[float] = Field(default=None, ge=0, le=1)
+    sections_present: List[str] = Field(default_factory=list, max_length=20)
+    sections_missing: List[str] = Field(default_factory=list, max_length=20)
+    formatting_issues: List[str] = Field(default_factory=list, max_length=30)
+    stats: Optional[Dict[str, Any]] = None
+
 
 class QuestionsRequest(BaseModel):
     gaps: List[str] = Field(..., min_length=1, max_length=20)
     resume_text: str = Field(..., max_length=TEXT_MAX)
     jd_text: str = Field(..., max_length=TEXT_MAX)
+    # The analysis operation id; groups this flow's AI usage. Not billed.
+    operation_id: Optional[str] = Field(default=None, pattern=_OPERATION_RE)
 
     @field_validator("gaps")
     @classmethod
@@ -51,8 +66,17 @@ class QuestionsRequest(BaseModel):
         return cleaned
 
 
+class QuestionDetail(BaseModel):
+    question: str = Field(..., max_length=1_000)
+    why: str = Field(default="", max_length=600)
+    optional: bool = False
+
+
 class QuestionsResponse(BaseModel):
     questions: List[str] = Field(..., max_length=20)
+    # Same order as ``questions``: why each answer matters, and whether the
+    # question can be skipped.
+    details: List[QuestionDetail] = Field(default_factory=list, max_length=20)
 
 
 class QAPair(BaseModel):
@@ -63,7 +87,17 @@ class QAPair(BaseModel):
 class SuggestionsRequest(BaseModel):
     resume_text: str = Field(..., min_length=1, max_length=TEXT_MAX)
     jd_text: str = Field(..., max_length=TEXT_MAX)
-    qa_pairs: List[QAPair] = Field(..., min_length=1, max_length=20)
+    # May be empty: sentence rewrites need no answers.
+    qa_pairs: List[QAPair] = Field(default_factory=list, max_length=20)
+    operation_id: Optional[str] = Field(default=None, pattern=_OPERATION_RE)
+    resume_id: Optional[UUID] = None
+
+
+class SuggestionValidation(BaseModel):
+    # verified | needs_confirmation
+    status: str = Field(default="verified", max_length=32)
+    flags: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
+    messages: List[str] = Field(default_factory=list, max_length=20)
 
 
 class Suggestion(BaseModel):
@@ -74,9 +108,48 @@ class Suggestion(BaseModel):
     reason: str = Field(default="", max_length=2_000)
     impact: Literal["high", "medium", "low"] = "medium"
 
+    # rewrite: same achievement, better wording. addition: new text grounded
+    # in the user's answers. structure: an organisational change.
+    type: Literal["rewrite", "addition", "structure"] = "addition"
+    category: Optional[str] = Field(default=None, max_length=60)
+    style: Optional[str] = Field(default=None, max_length=40)
+    jd_keywords: List[str] = Field(default_factory=list, max_length=20)
+    evidence: Optional[str] = Field(default=None, max_length=2_000)
+    needs_info: Optional[str] = Field(default=None, max_length=1_000)
+    validation: SuggestionValidation = Field(default_factory=SuggestionValidation)
+    status: Literal["pending", "accepted", "rejected", "edited", "needs_clarification"] = "pending"
+    edited_text: Optional[str] = Field(default=None, max_length=8_000)
+
 
 class SuggestionsResponse(BaseModel):
     suggestions: List[Suggestion] = Field(..., max_length=50)
+    # Identifies this set for the approval endpoints; null when suggestions
+    # could not be stored (database not configured).
+    batch_id: Optional[str] = None
+    persisted: bool = False
+    # (prompt_version_id, label) used for this generation; server-side only.
+    _prompt: tuple = PrivateAttr(default=(None, None))
+
+
+class RoastRequest(BaseModel):
+    resume_text: str = Field(..., min_length=1, max_length=TEXT_MAX)
+    mode: Literal["smooth", "funny", "brutal"] = "funny"
+
+
+class RoastFinding(BaseModel):
+    excerpt: str = Field(..., max_length=1_000)
+    problem: str = Field(..., max_length=1_000)
+    suggestion: str = Field(..., max_length=1_000)
+    severity: Literal["high", "medium", "low"] = "medium"
+    roast_line: str = Field(default="", max_length=600)
+
+
+class RoastResponse(BaseModel):
+    mode: Literal["smooth", "funny", "brutal"]
+    overall_score: int = Field(..., ge=0, le=100)
+    verdict: str = Field(..., max_length=2_000)
+    findings: List[RoastFinding] = Field(..., max_length=20)
+    priority_plan: List[str] = Field(..., max_length=10)
 
 
 class GenerateResumeRequest(BaseModel):
@@ -85,6 +158,11 @@ class GenerateResumeRequest(BaseModel):
     accepted_suggestions: List[Suggestion] = Field(default_factory=list, max_length=50)
     template_id: str = Field(default="professional", max_length=64)
     target_pages: Optional[int] = None
+    # The analysis operation id (groups AI usage for this resume flow).
+    operation_id: Optional[str] = Field(default=None, pattern=_OPERATION_RE)
+    # Rubric breakdown returned by /analyze. When supplied, updated scores
+    # are recomputed in code instead of by another model call.
+    analysis_breakdown: Optional[Dict[str, Any]] = None
 
     # Optional Career Workspace metadata.  These do not change generation
     # behaviour; when present and the database is available, the successful
@@ -122,6 +200,9 @@ class GenerateResumeResponse(BaseModel):
     version_number: Optional[int] = None
     # Non-fatal persistence problem; the LaTeX/PDF result is still valid.
     persistence_warning: Optional[str] = None
+    # Statements in the generated resume that could not be traced to the
+    # user's resume or an approved suggestion, so the user can check them.
+    integrity_warnings: List[str] = Field(default_factory=list)
 
 
 class CompileResumeRequest(BaseModel):

@@ -59,7 +59,17 @@ _CAPTCHA_MARKERS = ("g-recaptcha", "h-captcha", "cf-challenge", "cf_chl_", "capt
 
 
 class FetchBlocked(RuntimeError):
-    """The site refused or disallowed access. Message is safe to show admins."""
+    """The site refused or disallowed access. Message is safe to show admins.
+
+    Carries a ``failure_class`` (derived from the message when not given) so
+    the ingestion circuit breaker can tell a bot challenge from a timeout.
+    """
+
+    def __init__(self, message: str, failure_class=None):
+        super().__init__(message)
+        from app.services.jobs.failure_classifier import classify_message
+
+        self.failure_class = failure_class or classify_message(message)
 
 
 class UnsafeURL(ValueError):

@@ -1,6 +1,7 @@
 """Razorpay payment endpoints (authenticated, server-priced)."""
 import asyncio
 import logging
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -54,6 +55,13 @@ class VerifyPaymentResponse(BaseModel):
     subscription: Optional[dict] = None
 
 
+
+def _int_or_none(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
 @router.post(
     "/create-order",
     response_model=CreateOrderResponse,
@@ -78,6 +86,20 @@ async def create_order(
         )
     if payload.currency and payload.currency.upper() != product.currency:
         raise HTTPException(status_code=400, detail="Unsupported currency.")
+
+    if product.founding and not config.FOUNDING_SALES_OPEN:
+        # After launch, founding prices are renewals for existing members only.
+        since = store.founding_since(user.uid)
+        window_ms = config.FOUNDING_RENEWAL_DAYS * 86_400_000
+        if not since or time.time() * 1000 - since > window_ms:
+            raise HTTPException(
+                status_code=403,
+                detail="Founding plans are closed. See the current plans instead.",
+            )
+
+    if product.founding and not store.founding_since(user.uid):
+        from app.routers.waitlist import _require_spot  # local import avoids a cycle
+        _require_spot(store, (user.email or "").strip().lower() or None)
 
     try:
         order = await asyncio.to_thread(
@@ -215,6 +237,18 @@ async def verify_payment(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Payment succeeded but activation is delayed. Please contact support.",
         )
+
+    if product.get("founding") and user.email:
+        try:
+            store.mark_waitlist_paid(
+                user.email.strip().lower(),
+                str(product.get("id", "")).removeprefix("founding_"),
+                user.uid,
+                payload.razorpay_order_id,
+                _int_or_none(product.get("amount")),
+            )
+        except Exception:
+            logger.warning("Could not mark waitlist entry paid", exc_info=True)
 
     try:
         store.mark_order_paid(payload.razorpay_order_id, payload.razorpay_payment_id)

@@ -4,11 +4,12 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app import config
+from app.ai.engine import AIContext
 from app.auth import AuthUser, get_current_user
 from app.deps import get_store_dep
 from app.models import AnalyzeRequest, AnalyzeResponse
 from app.rate_limit import user_rate_limit
-from app.services.gpt_service import analyze_resume_jd
+from app.services.gpt_service import analyze_resume_jd, precheck_inputs
 from app.services.store import (
     AppStore,
     InsufficientBalance,
@@ -34,14 +35,19 @@ async def analyze(
     """
     Compare resume and JD.  This is the only billable step.
 
-    The credit/subscription consumption and the analysis result are tied to an
-    idempotency key, so retries never double-charge and a failed analysis is
-    refunded.
+    Order of operations:
+    1. validate the request for free (no credit is reserved for unusable input);
+    2. reserve the credit under an idempotency key;
+    3. run the analysis; refund on any failure;
+    4. mark the operation complete with its result, so a retry replays the
+       stored result instead of charging or calling the model again.
     """
     if not payload.resume_text.strip():
         raise HTTPException(status_code=400, detail="resume_text is empty.")
     if not payload.jd_text.strip():
         raise HTTPException(status_code=400, detail="jd_text is empty.")
+    # Raises 422 for inputs that are obviously not a resume / job description.
+    precheck_inputs(payload.resume_text, payload.jd_text)
 
     try:
         operation = store.begin_operation(
@@ -68,19 +74,21 @@ async def analyze(
         try:
             return AnalyzeResponse(**operation.result)
         except Exception:
-            # Cached payload is unusable; fall through and re-run is unsafe
-            # because the operation is already completed. Report a conflict.
+            # Cached payload is unusable; re-running is unsafe because the
+            # operation is already completed. Report a conflict.
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This analysis has already been completed.",
             )
 
+    ctx = AIContext(uid=user.uid, workflow_id=operation.operation_id)
     try:
         result = await asyncio.to_thread(
             analyze_resume_jd,
             payload.resume_text,
             payload.jd_text,
             payload.is_rezjd_generated,
+            ctx,
         )
     except HTTPException:
         store.reverse_operation(user.uid, operation.operation_id, "validation_failed")

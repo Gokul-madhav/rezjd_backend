@@ -99,3 +99,22 @@ def delete_job_description_html(key: Optional[str]) -> None:
         client.delete_object(Bucket=config.R2_BUCKET, Key=key)
     except Exception:
         logger.warning("R2 delete failed for key %s", key, exc_info=True)
+
+
+def delete_job_description_html_many(keys) -> None:
+    """Best-effort bulk delete (up to 1000 keys per R2 request); never raises."""
+    keys = [k for k in keys if k]
+    if not keys:
+        return
+    client = _client()
+    if client is None:
+        return
+    for start in range(0, len(keys), 1000):
+        chunk = keys[start:start + 1000]
+        try:
+            client.delete_objects(
+                Bucket=config.R2_BUCKET,
+                Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True},
+            )
+        except Exception:
+            logger.warning("R2 bulk delete failed for %d key(s)", len(chunk), exc_info=True)

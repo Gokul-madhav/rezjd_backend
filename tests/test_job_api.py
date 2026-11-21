@@ -153,7 +153,7 @@ def test_job_detail_and_match_breakdown(user_client, seeded):
     assert set(match["matched_skills"]) >= {"Python", "FastAPI", "PostgreSQL"}
     assert len(match["dimensions"]) == 6
     assert "not a hiring probability" in match["disclaimer"]
-    assert match["algorithm_version"] == "v1"
+    assert match["algorithm_version"] == "v2"
 
 
 def test_expired_job_detail_is_still_viewable_and_flagged(user_client, seeded):
@@ -366,3 +366,27 @@ def test_admin_trigger_ingestion_runs_in_background(admin_client, monkeypatch, d
     assert runs[0]["source_name"] == "Acme"
     health = admin_client.get(f"{API}/admin/job-health").json()
     assert health["api_ingestion_enabled"] is True
+
+
+def test_recommendations_find_relevant_jobs_outside_the_newest_window(user_client, seeded, db_session, monkeypatch):
+    """A relevant job must be scored even when many newer, unrelated jobs exist."""
+    from app import config as app_config
+    from app.services.jobs import recommendation_service
+
+    monkeypatch.setattr(app_config, "JOB_RECOMMEND_CANDIDATES", 20)
+    monkeypatch.setattr(recommendation_service, "_DISCOVERY_CANDIDATES", 5)
+    source_id = seeded["1"].source_id
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    for i in range(30):  # 30 newer, unrelated jobs - more than the candidate limit
+        db_session.add(Job(source_id=source_id, external_id=f"noise{i}", title=f"Store Manager {i}",
+                           company_name=f"Shop {i}", application_url=f"https://shop.example/{i}",
+                           content_hash=f"n{i}", normalized_company_key=f"shop {i}",
+                           normalized_title_key=f"store manager {i}", status="active",
+                           posted_at=now - timedelta(minutes=i)))
+    db_session.commit()
+
+    _profile(user_client)
+    titles = [i["title"] for i in user_client.get(f"{API}/jobs/recommended?limit=50").json()["items"]]
+    assert titles[0] == "Senior Backend Engineer"
+    assert all(not t.startswith("Store Manager") for t in titles[:1])

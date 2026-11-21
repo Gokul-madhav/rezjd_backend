@@ -448,3 +448,58 @@ def test_success_resets_the_429_streak_for_the_next_call(monkeypatch):
     # Starts back at the base cooldown, not continuing to escalate from the
     # previous call's streak of 2.
     assert cooldowns[0] == first_call_cooldowns[0]
+
+
+# url mode + recency window
+def _state_of(url):
+    import json as _json
+    from urllib.parse import parse_qs as _pq, urlparse as _up
+    return _json.loads(_pq(_up(url).query)["searchState"][0])
+
+
+def test_url_mode_applies_days_window_to_search_state():
+    cfg = CONN.validate_config({
+        "url": "https://hiringcafe.com/classic?searchState=%7B%22searchQuery%22%3A%22x%22%7D", "days": 7,
+    })
+    state = _state_of(CONN.endpoint(cfg))
+    assert state["searchQuery"] == "x"
+    assert state["dateFetchedPastNDays"] == 14  # "Past week" bucket
+
+
+def test_url_mode_applies_minutes_window_to_search_state():
+    cfg = CONN.validate_config({
+        "url": "https://hiringcafe.com/classic?searchState=%7B%22dateFetchedPastNDays%22%3A61%7D", "minutes": 60,
+    })
+    assert _state_of(CONN.endpoint(cfg))["dateFetchedPastNDays"] == 2  # "Past 24 hours"
+
+
+def test_url_mode_without_window_leaves_link_unchanged():
+    url = "https://hiringcafe.com/classic?searchState=%7B%22dateFetchedPastNDays%22%3A61%7D"
+    assert CONN.endpoint(CONN.validate_config({"url": url})) == url
+
+
+# save_batch_size: save every N jobs as they are scraped
+@pytest.mark.parametrize("size,expected", [
+    (None, [["r1", "r2", "r3", "r4", "r5"]]),
+    (1, [["r1"], ["r2"], ["r3"], ["r4"], ["r5"]]),
+    (2, [["r1", "r2"], ["r3", "r4"], ["r5"]]),
+    (3, [["r1", "r2", "r3"], ["r4", "r5"]]),
+])
+def test_save_batch_size_hands_jobs_to_on_batch_in_chunks(monkeypatch, size, expected):
+    html = _fake_page_html([_hit(f"r{i}") for i in range(1, 6)], is_last=True)
+    monkeypatch.setattr(HiringCafeConnector, "_get", lambda self, url, **kw: html)
+    raw = {"max_pages": 1, "days": 0, "fetch_details": False}
+    if size:
+        raw["save_batch_size"] = size
+    batches = []
+    results, _ = CONN._fetch_jobs_with_notes(
+        CONN.validate_config(raw), on_batch=lambda b: batches.append([h["requisition_id"] for h in b])
+    )
+    assert batches == expected
+    assert [r["requisition_id"] for r in results] == ["r1", "r2", "r3", "r4", "r5"]
+
+
+@pytest.mark.parametrize("bad", [-1, 41, "x"])
+def test_save_batch_size_rejects_bad_values(bad):
+    with pytest.raises(ConnectorConfigError):
+        CONN.validate_config({"save_batch_size": bad})

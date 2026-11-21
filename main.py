@@ -26,17 +26,21 @@ from app.db.session import DatabaseUnavailable, check_database, dispose_engine
 from app.logging_config import configure_logging
 from app.routers import (
     admin,
+    admin_ai,
     admin_jobs,
     analyze,
     billing,
     career,
+    dashboard,
     jobs,
     payment,
     questions,
     resume,
     resume_library,
+    roast,
     suggestions,
     telemetry,
+    waitlist,
     upload,
 )
 from app.services import scheduler
@@ -307,14 +311,18 @@ app.include_router(analyze.router)
 app.include_router(questions.router)
 app.include_router(suggestions.router)
 app.include_router(resume.router)
+app.include_router(roast.router)
 app.include_router(payment.router)
 app.include_router(billing.router)
 app.include_router(admin.router)
 app.include_router(telemetry.router)
+app.include_router(waitlist.router)
 app.include_router(career.router, prefix="/api/v1")
 app.include_router(resume_library.router, prefix="/api/v1")
 app.include_router(jobs.router, prefix="/api/v1")
 app.include_router(admin_jobs.router, prefix="/api/v1")
+app.include_router(admin_ai.router, prefix="/api/v1")
+app.include_router(dashboard.router, prefix="/api/v1")
 
 
 @app.get("/")

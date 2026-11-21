@@ -21,6 +21,7 @@ class Product:
     plan_id: Optional[str] = None
     duration_days: int = 0
     resume_limit: int = 0
+    founding: bool = False    # waitlist-only founding plan
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -58,6 +59,46 @@ PRODUCTS: dict[str, Product] = {
         plan_id="monthly",
         duration_days=30,
         resume_limit=60,
+    ),
+    # --- Founding plans: sold only while the waitlist is open (and, after
+    # launch, as renewals to existing founding members for 12 months).
+    "founding_starter": Product(
+        id="founding_starter",
+        label="Founding Starter pack (10 credits)",
+        kind="credits",
+        amount=12_900,
+        credits=10,
+        founding=True,
+    ),
+    "founding_lite": Product(
+        id="founding_lite",
+        label="Founding Lite (1 month)",
+        kind="subscription",
+        amount=15_000,
+        plan_id="founding_lite",
+        duration_days=30,
+        resume_limit=15,
+        founding=True,
+    ),
+    "founding_pro": Product(
+        id="founding_pro",
+        label="Founding Pro (1 month)",
+        kind="subscription",
+        amount=49_900,
+        plan_id="founding_pro",
+        duration_days=30,
+        resume_limit=50,
+        founding=True,
+    ),
+    "founding_year": Product(
+        id="founding_year",
+        label="Founding Year (12 months)",
+        kind="subscription",
+        amount=549_900,
+        plan_id="founding_year",
+        duration_days=365,
+        resume_limit=600,
+        founding=True,
     ),
 }
 

@@ -27,7 +27,9 @@ from app import config
 from app.services.jobs.normalization import normalize_key
 from app.services.jobs.skills_vocab import canonical_skill, skill_key
 
-ALGORITHM_VERSION = "v1"
+# v2: relevance gate (role/skills must match for a high score), generic
+# title words ("engineer", "manager", ...) no longer count as a role match.
+ALGORITHM_VERSION = "v2"
 
 LABEL_THRESHOLDS = (
     (75, "strong", "Strong match"),
@@ -107,12 +109,12 @@ class JobInput:
     content_hash: str = ""
 
     @classmethod
-    def from_job(cls, job: Any) -> "JobInput":
+    def from_job(cls, job: Any, *, include_description: bool = True) -> "JobInput":
         return cls(
             title=job.title,
             required_skills=list(job.required_skills or []),
             preferred_skills=list(job.preferred_skills or []),
-            description_text=job.description_text,
+            description_text=job.description_text if include_description else None,
             experience_min_years=job.experience_min_years,
             experience_max_years=job.experience_max_years,
             seniority_level=job.seniority_level,
@@ -193,6 +195,35 @@ _LEVEL_WORDS = {
 }
 
 
+# Head nouns shared by unrelated jobs ("Software Engineer" / "Sales Engineer",
+# "Product Manager" / "Store Manager"). Sharing only these is not a role match.
+_GENERIC_ROLE_WORDS = {
+    "engineer", "manager", "analyst", "specialist", "consultant", "executive", "officer",
+    "assistant", "coordinator", "administrator", "representative", "technician", "associate",
+    "advisor", "agent", "operator", "worker", "staff", "member", "professional", "expert",
+    "partner", "support", "services", "service", "team", "group", "department",
+    "development", "business", "site", "general", "senior", "operations",
+}
+
+
+# Title words that place a job in the same field, so e.g. "Software Developer"
+# and "Full Stack Engineer" count as related even with no specific word shared.
+_ROLE_FAMILIES = (
+    {"software", "full", "stack", "front", "back", "web", "mobile", "android", "ios", "application",
+     "applications", "platform", "java", "python", "javascript", "react", "node", "net", "golang",
+     "programming", "cloud", "dev", "ops", "reliability", "embedded", "firmware", "game"},
+    {"data", "machine", "learning", "artificial", "intelligence", "scientist", "science", "bi",
+     "business intelligence", "statistician", "nlp", "vision", "deep"},
+    {"design", "designer", "user", "experience", "interface", "graphic", "visual", "product design"},
+    {"marketing", "seo", "content", "brand", "growth", "social", "media", "digital", "copywriter"},
+    {"sales", "account", "customer", "success"},
+    {"finance", "financial", "accountant", "accounting", "audit", "tax", "treasury", "payroll"},
+    {"hr", "human", "resources", "recruiter", "recruitment", "talent", "acquisition", "people"},
+    {"quality", "assurance", "test", "testing", "tester", "automation", "sdet"},
+    {"security", "cyber", "cybersecurity", "penetration", "soc", "infosec"},
+)
+
+
 def _role_tokens(title: str) -> set[str]:
     text = normalize_key(title)
     for src, dst in _ROLE_SYNONYMS.items():
@@ -205,13 +236,32 @@ def role_similarity(a: str, b: str) -> float:
     ta, tb = _role_tokens(a), _role_tokens(b)
     if not ta or not tb:
         return 0.0
-    overlap = len(ta & tb)
+    shared = ta & tb
+    overlap = len(shared)
     if overlap == 0:
-        return 0.0
+        same_field = any((ta - _GENERIC_ROLE_WORDS) & fam and (tb - _GENERIC_ROLE_WORDS) & fam
+                         for fam in _ROLE_FAMILIES)
+        return 0.6 if same_field else 0.0
     # Containment favours "Software Engineer" vs "Senior Software Engineer, Payments".
     containment = overlap / min(len(ta), len(tb))
     jaccard = overlap / len(ta | tb)
-    return round(0.7 * containment + 0.3 * jaccard, 3)
+    sim = 0.7 * containment + 0.3 * jaccard
+    if not (shared - _GENERIC_ROLE_WORDS):
+        # Only a generic word in common ("Software Engineer" vs "Sales Engineer").
+        sim *= 0.35
+    if any((ta - _GENERIC_ROLE_WORDS) & fam and (tb - _GENERIC_ROLE_WORDS) & fam for fam in _ROLE_FAMILIES):
+        sim = max(sim, 0.6)  # same field (e.g. software / data / design)
+    return round(sim, 3)
+
+
+def role_keywords(titles: list[str]) -> set[str]:
+    """Distinctive words from the user's role titles, for finding candidate jobs."""
+    words: set[str] = set()
+    for title in titles:
+        for token in normalize_key(title or "").split():
+            if len(token) >= 3 and token not in _LEVEL_WORDS and token not in _GENERIC_ROLE_WORDS                     and not token.isdigit():
+                words.add(token)
+    return words
 
 
 # ---------------------------------------------------------------------------
@@ -360,8 +410,14 @@ _STOP = {"and", "the", "with", "for", "you", "our", "are", "will", "your", "that
          "their", "they", "what", "years", "experience", "role", "job", "skills", "strong"}
 
 
+# Only the start of a description is compared: it holds the summary and core
+# requirements, and it lets recommendation lists fetch a short prefix instead
+# of every full description (the dominant cost of ranking hundreds of jobs).
+DESCRIPTION_SCORE_CHARS = 1500
+
+
 def _score_description(p: ProfileInput, j: JobInput, weight: float) -> Dimension:
-    text = (j.description_text or "").lower()
+    text = (j.description_text or "")[:DESCRIPTION_SCORE_CHARS].lower()
     if len(text) < 200:
         return Dimension("description", weight, None, "The listing description is too short to compare.")
     terms = [t.lower() for t in (p.skills + p.project_technologies + p.target_roles + p.summary_keywords) if t]
@@ -429,6 +485,29 @@ def compute_match(profile: ProfileInput, job: JobInput) -> MatchResult:
     else:
         score = round(sum(d.weight * d.score for d in evaluable) / total_weight)
     score = max(0, min(100, int(score)))
+
+    # Relevance gate: experience, location and salary say nothing about
+    # whether this is the *kind* of job the user wants, so they must not be
+    # able to lift an unrelated job (e.g. a Mechanical Engineer role for a
+    # software developer) into a "good match". Scale the score down unless the
+    # role or skills (or, failing both, the description) actually match.
+    relevance_note = None
+    by_key = {d.key: d for d in evaluable}
+    core = [by_key[k].score for k in ("role", "skills") if k in by_key]
+    if not core and "description" in by_key:
+        core = [round(by_key["description"].score * 0.8)]
+    if core:
+        relevance = 0.5 * max(core) + 0.5 * (sum(core) / len(core))
+        factor = 0.3 + 0.7 * min(1.0, relevance / 60.0)
+        if factor < 1.0:
+            score = round(score * factor)
+            if relevance < 40:
+                relevance_note = "Score lowered: the job title and skills don't closely match your profile."
+    elif evaluable:
+        # Nothing tells us whether the job is relevant - never call it a strong match.
+        score = min(score, 45)
+        relevance_note = "Score capped: we couldn't compare the role or skills for this job."
+    score = max(0, min(100, int(score)))
     core_evaluable = sum(1 for d in evaluable if d.key in ("skills", "role"))
     confidence = "high" if len(evaluable) >= 4 and core_evaluable == 2 else (
         "medium" if len(evaluable) >= 2 and core_evaluable >= 1 else "low"
@@ -445,6 +524,8 @@ def compute_match(profile: ProfileInput, job: JobInput) -> MatchResult:
         if d.score is not None and d.key in ("role", "experience", "location", "salary"):
             highlights.append(d.summary)
     limitations = [d.summary for d in dims if d.score is None]
+    if relevance_note:
+        limitations.insert(0, relevance_note)
     if confidence == "low":
         limitations.insert(0, "Limited data — this estimate is based on few comparable fields.")
 

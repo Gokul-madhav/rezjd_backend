@@ -357,3 +357,17 @@ from app.db.job_models import (  # noqa: E402,F401
     SavedJob,
     SchedulerSetting,
 )
+
+# AI orchestration models (prompt registry, usage, cache, suggestions).
+from app.db.ai_models import (  # noqa: E402,F401
+    AdminAuditLog,
+    AICacheEntry,
+    AIPromptAssignment,
+    AIPromptAuditLog,
+    AIPromptTemplate,
+    AIPromptTestRun,
+    AIPromptVersion,
+    AIUsageLog,
+    ResumeSuggestion,
+    SystemSetting,
+)

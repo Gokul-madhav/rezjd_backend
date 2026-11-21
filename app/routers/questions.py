@@ -4,6 +4,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app import config
+from app.ai.engine import AIContext
 from app.auth import AuthUser, get_current_user
 from app.models import QuestionsRequest, QuestionsResponse
 from app.rate_limit import user_rate_limit
@@ -24,7 +25,7 @@ async def get_questions(
     user: AuthUser = Depends(get_current_user),
 ):
     """
-    Generate 3-10 targeted questions based on identified gaps.
+    Generate targeted questions (with a reason for each) from the identified gaps.
 
     Authenticated and rate-limited, but not billed: analysis is the only
     credit-consuming step (unchanged from the original product flow).
@@ -33,7 +34,8 @@ async def get_questions(
         raise HTTPException(status_code=400, detail="No gaps provided.")
     try:
         return await asyncio.to_thread(
-            generate_questions, payload.gaps, payload.resume_text, payload.jd_text
+            generate_questions, payload.gaps, payload.resume_text, payload.jd_text,
+            AIContext(uid=user.uid, workflow_id=payload.operation_id),
         )
     except HTTPException:
         raise

@@ -26,13 +26,14 @@ from app import config as app_config
 from app.services.jobs.base_connector import (
     ConnectorConfigError,
     ConnectorFetchError,
+    FetchResult,
     InvalidJobRecord,
     JobSourceConnector,
     NormalizedJob,
     enrich_from_description,
     html_fields,
 )
-from app.services.jobs.http_client import ConnectorHTTPError, get_json
+from app.services.jobs.http_client import NOT_MODIFIED, ConnectorHTTPError, NotModified, get_json
 from app.services.jobs.normalization import (
     clean_text,
     normalize_currency,
@@ -104,20 +105,36 @@ class GreenhouseConnector(JobSourceConnector):
     def fetch_jobs(
         self, config: dict[str, Any], *, client: Optional[httpx.Client] = None
     ) -> list[dict[str, Any]]:
+        # ``_http_validators`` (when present) is updated in place by get_json.
+        validators = config.get("_http_validators")
         try:
             payload = get_json(
                 self.endpoint(config),
                 params={"content": "true", "pay_transparency": "true"},
                 client=client,
+                validators=validators if isinstance(validators, dict) else None,
             )
         except ConnectorHTTPError as exc:
             if exc.status_code == 404:
                 raise ConnectorFetchError("Greenhouse board not found (check board_token).") from exc
             raise ConnectorFetchError(f"Greenhouse request failed: {exc}") from exc
+        if payload is NOT_MODIFIED:
+            raise NotModified()
         if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
             raise ConnectorFetchError("Unexpected Greenhouse response format.")
         jobs = [j for j in payload["jobs"] if isinstance(j, dict)]
         return jobs[: app_config.JOB_INGESTION_MAX_JOBS_PER_SOURCE]
+
+    def fetch_result(self, config: dict[str, Any], *, client: Optional[httpx.Client] = None,
+                     on_progress=None, on_batch=None) -> FetchResult:
+        """Conditional fetch: an unchanged board costs one 304 response."""
+        validators = dict(config.get("_http_validators") or {})
+        try:
+            jobs = self.fetch_jobs({**config, "_http_validators": validators}, client=client)
+        except NotModified:
+            return FetchResult([], False, ["Board unchanged since the last run (HTTP 304)."], {},
+                               not_modified=True)
+        return FetchResult(jobs, True, [], {"_http_validators": validators})
 
     def normalize_job(self, raw: dict[str, Any], config: dict[str, Any]) -> NormalizedJob:
         external_id = raw.get("id")
