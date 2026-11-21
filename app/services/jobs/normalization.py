@@ -125,6 +125,48 @@ def sanitize_html(raw: Optional[str], *, max_chars: int = 200_000) -> tuple[Opti
     return (clean or None), (text or None)
 
 
+_BULLET_RE = re.compile(r"^\s*(?:[-*\u2022\u25aa\u25cf\u2023\u2013]|\d{1,2}[.)])\s+")
+
+
+def text_to_html(text: Optional[str], *, max_chars: int = 200_000) -> Optional[str]:
+    """Rebuild simple, safe HTML from a plain-text description.
+
+    Used when the original HTML is unavailable (e.g. a lost object-storage
+    copy): blank lines become paragraphs, bullet-style lines become a list.
+    Every piece of text is escaped, so the output is always safe to render.
+    """
+    if not text or not isinstance(text, str) or not text.strip():
+        return None
+    out: list[str] = []
+    for block in re.split(r"\n\s*\n", text.strip()[:max_chars]):
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        para: list[str] = []
+        items: list[str] = []
+
+        def flush_para() -> None:
+            if para:
+                out.append("<p>" + "<br>".join(html.escape(x) for x in para) + "</p>")
+                para.clear()
+
+        def flush_items() -> None:
+            if items:
+                out.append("<ul>" + "".join(f"<li>{html.escape(x)}</li>" for x in items) + "</ul>")
+                items.clear()
+
+        for line in lines:
+            if _BULLET_RE.match(line):
+                flush_para()
+                items.append(_BULLET_RE.sub("", line, count=1))
+            else:
+                flush_items()
+                para.append(line)
+        flush_para()
+        flush_items()
+    return "".join(out) or None
+
+
 # ---------------------------------------------------------------------------
 # URLs
 # ---------------------------------------------------------------------------

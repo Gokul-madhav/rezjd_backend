@@ -429,3 +429,24 @@ class _Ctx:
 
     def __exit__(self, *exc):
         return False
+
+
+def test_only_one_server_holds_the_collector_lease(db_session, monkeypatch):
+    from datetime import timedelta
+    from app.services import scheduler as sched
+    now = sched.utcnow()
+    monkeypatch.setattr(sched, "INSTANCE_ID", "laptop:1:aaaa")
+    assert sched.claim_lease(db_session, now) is True
+    assert sched.claim_lease(db_session, now + timedelta(seconds=30)) is True  # renew own lease
+
+    monkeypatch.setattr(sched, "INSTANCE_ID", "prod:2:bbbb")
+    assert sched.claim_lease(db_session, now + timedelta(seconds=60)) is False  # laptop still holds it
+    # Laptop stopped renewing: once the lease expires production takes over.
+    assert sched.claim_lease(db_session, now + timedelta(seconds=sched.LEASE_SECONDS + 60)) is True
+
+    monkeypatch.setattr(sched, "INSTANCE_ID", "laptop:1:aaaa")
+    assert sched.claim_lease(db_session, now + timedelta(seconds=sched.LEASE_SECONDS + 90)) is False
+    monkeypatch.setattr(sched, "INSTANCE_ID", "prod:2:bbbb")
+    sched.release_lease(db_session)
+    monkeypatch.setattr(sched, "INSTANCE_ID", "laptop:1:aaaa")
+    assert sched.claim_lease(db_session, now + timedelta(seconds=sched.LEASE_SECONDS + 120)) is True

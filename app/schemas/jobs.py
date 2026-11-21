@@ -302,6 +302,8 @@ class IngestionRunOut(ORM):
     notes: Optional[str] = None
     failure_class: Optional[str] = None
     duration_seconds: Optional[float] = None
+    # Admin control of a running run: "paused", "stopping" or None.
+    control: Optional[str] = None
 
 
 class SchedulerSettingsOut(ORM):
@@ -310,6 +312,10 @@ class SchedulerSettingsOut(ORM):
     last_run_at: Optional[datetime] = None
     last_run_status: Optional[str] = None
     last_run_summary: Optional[str] = None
+    lease_owner: Optional[str] = None      # server currently collecting jobs
+    lease_until: Optional[datetime] = None
+    this_server: Optional[str] = None       # the server answering this request
+    r2_bucket: Optional[str] = None         # bucket this server stores descriptions in
 
 
 class JobCleanupOut(BaseModel):

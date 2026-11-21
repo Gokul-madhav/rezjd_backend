@@ -9,17 +9,26 @@ manually triggered from the admin panel - via
 ``ingestion_service.advance_schedule``. Editing the admin panel changes
 behaviour immediately, no restart needed.
 
-Caveats (documented, not solved here):
-* Single-process only. Running multiple API instances would multiply
-  ingestion runs; this is fine for a single-instance deployment and should
-  be revisited before scaling horizontally.
+Single collector: several API processes or deployments may share one
+database, but only the one holding the lease on the settings row
+(``lease_owner`` / ``lease_until``) runs scheduled scrapes and cleanup. The
+holder renews it every minute; if it stops, another takes over once the
+lease expires (``LEASE_SECONDS``).
+
+Caveat:
 * A tick that runs long (e.g. the RezJd aggregator's pagination) blocks the
   next tick, not the API itself (APScheduler runs it in a worker thread).
 """
 from __future__ import annotations
 
 import logging
+import os
+import socket
 import threading
+import uuid
+from datetime import timedelta
+
+from sqlalchemy import or_, update
 
 from app import config
 from app.db.job_models import SCHEDULER_SETTING_ID, SchedulerSetting
@@ -37,6 +46,65 @@ from app.services.jobs.ingestion_service import (
 logger = logging.getLogger(__name__)
 
 _scheduler = None
+
+# Identifies this server process as the lease holder.
+INSTANCE_ID = f"{socket.gethostname()[:120]}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+LEASE_SECONDS = max(180, 3 * config.JOB_SCHEDULER_TICK_SECONDS)
+_lease_notice_logged = False
+
+
+def claim_lease(db, now=None) -> bool:
+    """Take or renew the collector lease. True if this process holds it."""
+    global _lease_notice_logged
+    now = now or utcnow()
+    get_or_create_settings(db)
+    result = db.execute(
+        update(SchedulerSetting)
+        .where(
+            SchedulerSetting.id == SCHEDULER_SETTING_ID,
+            or_(
+                SchedulerSetting.lease_owner.is_(None),
+                SchedulerSetting.lease_owner == INSTANCE_ID,
+                SchedulerSetting.lease_until.is_(None),
+                SchedulerSetting.lease_until < now,
+            ),
+        )
+        .values(lease_owner=INSTANCE_ID, lease_until=now + timedelta(seconds=LEASE_SECONDS))
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    held = (result.rowcount or 0) == 1
+    if not held and not _lease_notice_logged:
+        owner = db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
+        db.refresh(owner)
+        logger.warning(
+            "Job scheduler idle: another server (%s) is collecting jobs for this database.", owner.lease_owner
+        )
+        _lease_notice_logged = True
+    elif held:
+        _lease_notice_logged = False
+    return held
+
+
+def release_lease(db) -> None:
+    db.execute(
+        update(SchedulerSetting)
+        .where(SchedulerSetting.id == SCHEDULER_SETTING_ID, SchedulerSetting.lease_owner == INSTANCE_ID)
+        .values(lease_owner=None, lease_until=None)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+
+
+def _renew_lease() -> None:
+    """Heartbeat: keep the lease while a long scrape is still running."""
+    try:
+        with session_scope() as db:
+            settings = get_or_create_settings(db)
+            if settings.enabled:
+                claim_lease(db)
+    except Exception:  # noqa: BLE001 - never crash the scheduler loop
+        logger.exception("Scheduler lease renewal failed")
 
 
 def get_or_create_settings(db) -> SchedulerSetting:
@@ -91,6 +159,8 @@ def _tick() -> None:
             if not settings.enabled:
                 return
             now = utcnow()
+            if not claim_lease(db, now):
+                return
             due = due_sources(db, default_interval_minutes=settings.interval_minutes, now=now)
             if not due:
                 return
@@ -145,7 +215,7 @@ def _sweep_old_jobs() -> None:
     try:
         with session_scope() as db:
             settings = get_or_create_settings(db)
-            if settings.cleanup_enabled:
+            if settings.cleanup_enabled and claim_lease(db):
                 run_job_cleanup(db, days=settings.cleanup_max_age_days, trigger="Automatic")
     except Exception:  # noqa: BLE001 - never crash the scheduler loop
         logger.exception("Old-job sweep failed")
@@ -164,11 +234,17 @@ def start() -> None:
         id="job_ingestion_tick", max_instances=1, coalesce=True,
     )
     _scheduler.add_job(
+        _renew_lease, "interval", seconds=60, id="collector_lease", max_instances=1, coalesce=True,
+    )
+    _scheduler.add_job(
         _sweep_old_jobs, "interval", minutes=config.JOB_MAX_AGE_SWEEP_MINUTES,
         id="old_job_sweep", max_instances=1, coalesce=True,
     )
     _scheduler.start()
-    logger.info("Job scheduler started (tick every %ss)", config.JOB_SCHEDULER_TICK_SECONDS)
+    logger.info(
+        "Job scheduler started (tick every %ss, instance %s, R2 bucket %s)",
+        config.JOB_SCHEDULER_TICK_SECONDS, INSTANCE_ID, config.R2_BUCKET or "disabled",
+    )
 
 
 def stop() -> None:
@@ -176,3 +252,8 @@ def stop() -> None:
     if _scheduler is not None:
         _scheduler.shutdown(wait=False)
         _scheduler = None
+        try:  # hand the lease over immediately instead of waiting for it to expire
+            with session_scope() as db:
+                release_lease(db)
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not release the scheduler lease", exc_info=True)

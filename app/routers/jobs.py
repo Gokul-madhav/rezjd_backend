@@ -41,6 +41,7 @@ from app.schemas.jobs import (
 from app.services.career import profile_completion, get_profile
 from app.services.jobs.matching_service import label_for
 from app.services.jobs.recommendation_service import match_jobs, recommend
+from app.services.jobs.normalization import text_to_html
 from app.services.jobs.search_service import SORT_OPTIONS, JobFilters, search_jobs
 
 router = APIRouter(tags=["jobs"])
@@ -211,7 +212,7 @@ def match_profile(
 ):
     """Bounded batch scoring (max 50 jobs) for explicitly requested listings."""
     ids = list(dict.fromkeys(payload.job_ids))
-    jobs = list(db.scalars(select(Job).where(Job.id.in_(ids))))
+    jobs = list(db.scalars(select(Job).options(defer(Job.description)).where(Job.id.in_(ids))))
     matches = match_jobs(db, user, jobs)
     order = {jid: i for i, jid in enumerate(ids)}
     return [
@@ -229,8 +230,11 @@ def job_detail(
     saved = db.scalar(select(SavedJob).where(SavedJob.user_id == user.id, SavedJob.job_id == job.id))
     matches = match_jobs(db, user, [job])
     detail = JobDetail.model_validate(job)
-    if job.description_html_r2_key:
-        detail.description = storage.get_job_description_html(job.description_html_r2_key) or job.description
+    # Full HTML: object storage first, then the Postgres copy, and finally a
+    # version rebuilt from the plain text so a lost HTML copy never shows a
+    # job as having no description.
+    html = storage.get_job_description_html(job.description_html_r2_key) if job.description_html_r2_key else None
+    detail.description = html or job.description or text_to_html(job.description_text)
     detail.snippet = _snippet(job)
     detail.source_provider = job.source.provider if job.source else None
     detail.is_saved = saved is not None

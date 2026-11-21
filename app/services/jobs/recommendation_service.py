@@ -319,7 +319,8 @@ def create_job_alerts(db: Session, job_ids: list[uuid.UUID]) -> int:
     if not prefs_rows:
         return 0
     jobs = list(db.scalars(
-        select(Job).where(Job.id.in_(job_ids[:500]), Job.status == "active", Job.is_hidden.is_(False))
+        select(Job).options(defer(Job.description))
+        .where(Job.id.in_(job_ids[:500]), Job.status == "active", Job.is_hidden.is_(False))
     ))
     created = 0
     for prefs in prefs_rows:

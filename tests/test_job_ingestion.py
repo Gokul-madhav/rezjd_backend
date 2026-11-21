@@ -484,3 +484,18 @@ def test_ingestion_skips_old_jobs_only_when_cleanup_enabled(db_session, gh_sourc
     run = run_ingestion(db_session, gh_source, client=mock_client(handler), now=NOW)
     assert _count(db_session, Job) == 0
     assert run.records_skipped == 1
+
+
+def test_known_detailed_descriptions_never_downloads_from_r2(db_session, hc_source, monkeypatch):
+    from app.services import storage
+    monkeypatch.setattr(storage, "get_job_description_html", lambda key: (_ for _ in ()).throw(AssertionError("R2 read")))
+    common = dict(source_id=hc_source.id, title="Engineer", company_name="Acme", normalized_company_key="acme",
+                  normalized_title_key="engineer", normalized_location_key="", first_seen_at=NOW, last_seen_at=NOW)
+    db_session.add(Job(external_id="db", application_url="https://hiringcafe.com/job/db", content_hash="a",
+                       description="<p>In Postgres</p>", description_text="In Postgres", **common))
+    db_session.add(Job(external_id="r2only", application_url="https://hiringcafe.com/job/r2", content_hash="b",
+                       description=None, description_html_r2_key="job-descriptions/x.html",
+                       description_text="Only in R2", **common))
+    db_session.commit()
+    known = _known_detailed_descriptions(db_session, hc_source)
+    assert known == {"db": {"description": "<p>In Postgres</p>", "description_text": "In Postgres"}}

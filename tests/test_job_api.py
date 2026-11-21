@@ -390,3 +390,16 @@ def test_recommendations_find_relevant_jobs_outside_the_newest_window(user_clien
     titles = [i["title"] for i in user_client.get(f"{API}/jobs/recommended?limit=50").json()["items"]]
     assert titles[0] == "Senior Backend Engineer"
     assert all(not t.startswith("Store Manager") for t in titles[:1])
+
+
+def test_job_detail_rebuilds_description_when_r2_copy_is_lost(user_client, seeded, db_session, monkeypatch):
+    """A job whose HTML only lived in R2 (now missing) shows its plain text instead of nothing."""
+    from app.services import storage
+    job = seeded["1"]
+    job.description = None
+    job.description_html_r2_key = "job-descriptions/lost.html"
+    job.description_text = "About the role\n\n- Build APIs\n- Ship <fast>"
+    db_session.commit()
+    monkeypatch.setattr(storage, "get_job_description_html", lambda key: None)
+    html = user_client.get(f"{API}/jobs/{job.id}").json()["description"]
+    assert html == "<p>About the role</p><ul><li>Build APIs</li><li>Ship &lt;fast&gt;</li></ul>"

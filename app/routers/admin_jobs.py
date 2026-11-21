@@ -15,12 +15,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app import config
 from app.auth import AuthUser, require_admin
 from app.db.job_models import SCHEDULER_SETTING_ID, Job, JobIngestionRun, SchedulerSetting, JobSource
 from app.db.session import session_scope
+from app.services.jobs import run_control
 from app.deps import get_db
 from app.rate_limit import user_rate_limit
 from app.schemas.jobs import (
@@ -90,6 +91,9 @@ def _source_out(db: Session, source: JobSource, counts: Optional[dict] = None) -
 def _run_out(run: JobIngestionRun, source_name: Optional[str] = None) -> IngestionRunOut:
     out = IngestionRunOut.model_validate(run)
     out.source_name = source_name
+    out.control = run_control.control_state(run)
+    if out.failure_class in run_control.CONTROL_FLAGS:
+        out.failure_class = None  # a pending pause/stop request, not a failure
     if run.completed_at and run.started_at:
         out.duration_seconds = round((run.completed_at - run.started_at).total_seconds(), 1)
     return out
@@ -354,6 +358,35 @@ def trigger_ingestion(
     return _run_out(run, source.name)
 
 
+def _control_run(run_id: UUID, action: str, db: Session) -> IngestionRunOut:
+    try:
+        run = run_control.request_control(db, run_id, action)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Ingestion run not found.") from exc
+    except run_control.RunNotRunning as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    source = db.get(JobSource, run.source_id)
+    return _run_out(run, source.name if source else None)
+
+
+@router.post("/job-ingestion-runs/{run_id}/pause", response_model=IngestionRunOut)
+def pause_run(run_id: UUID, _: AuthUser = Depends(require_admin), db: Session = Depends(get_db)):
+    """Pause a running scrape at its next safe point (before the next request)."""
+    return _control_run(run_id, "pause", db)
+
+
+@router.post("/job-ingestion-runs/{run_id}/resume", response_model=IngestionRunOut)
+def resume_run(run_id: UUID, _: AuthUser = Depends(require_admin), db: Session = Depends(get_db)):
+    """Resume a paused scrape where it left off."""
+    return _control_run(run_id, "resume", db)
+
+
+@router.post("/job-ingestion-runs/{run_id}/stop", response_model=IngestionRunOut)
+def stop_run(run_id: UUID, _: AuthUser = Depends(require_admin), db: Session = Depends(get_db)):
+    """Stop a running (or paused) scrape. Jobs already saved are kept."""
+    return _control_run(run_id, "stop", db)
+
+
 @router.post("/career-sites/preview", response_model=CareerSitePreviewOut)
 def preview_career_site(
     payload: CareerSitePreviewRequest,
@@ -427,7 +460,10 @@ def job_health(_: AuthUser = Depends(require_admin), db: Session = Depends(get_d
 
 @router.get("/scheduler", response_model=SchedulerSettingsOut)
 def get_scheduler(_: AuthUser = Depends(require_admin), db: Session = Depends(get_db)):
-    return scheduler_service.get_or_create_settings(db)
+    out = SchedulerSettingsOut.model_validate(scheduler_service.get_or_create_settings(db))
+    out.this_server = scheduler_service.INSTANCE_ID
+    out.r2_bucket = config.R2_BUCKET or None
+    return out
 
 
 @router.patch("/scheduler", response_model=SchedulerSettingsOut)
@@ -550,7 +586,7 @@ def list_admin_jobs(
     _: AuthUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Job)
+    stmt = select(Job).options(defer(Job.description))
     if source_id:
         stmt = stmt.where(Job.source_id == source_id)
     if status_filter:

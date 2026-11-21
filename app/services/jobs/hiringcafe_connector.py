@@ -98,7 +98,9 @@ NEXT_DATA_RE = re.compile(
     r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.DOTALL
 )
 JOB_LINK_RE = re.compile(r'href="(/job/[^"#?]+)"')
-IMPERSONATIONS = ["chrome", "chrome120", "safari17_0", "chrome124"]
+# Only fingerprints Cloudflare currently lets through (chrome120/chrome124 and
+# the newest chrome142/edge profiles get a 403 "Just a moment..." challenge).
+IMPERSONATIONS = ["chrome", "chrome136", "safari17_0", "chrome131"]
 
 # HiringCafe's fixed recency buckets: (searchState value, window in days).
 _RECENCY_BUCKETS: list[tuple[int, int]] = [
@@ -339,11 +341,10 @@ class HiringCafeConnector(JobSourceConnector):
             session = curl_requests.Session(impersonate=target)
         except Exception:
             session = curl_requests.Session(impersonate="chrome")
-        session.headers.update({
-            "Accept-Language": "en-US,en;q=0.9",
-            "Cache-Control": "no-cache",
-            "Referer": f"{BASE_URL}/",
-        })
+        # No extra headers: curl_cffi already sends the impersonated browser's
+        # own header set, and overriding Accept-Language/Cache-Control/Referer
+        # makes the request inconsistent with that fingerprint - Cloudflare
+        # answers every such request with a 403 challenge.
         return session
 
     def _get(self, url: str, *, json_response: bool = False) -> Any:
@@ -537,7 +538,11 @@ class HiringCafeConnector(JobSourceConnector):
         page_range = itertools.count() if max_pages == 0 else range(max_pages)
         fetch_details = config.get("fetch_details", True)
         known_detailed = config.get("_known_detailed") or {}
+        # Admin pause/stop hook (see run_control.py): blocks while paused,
+        # raises RunStopped on stop. A no-op outside an ingestion run.
+        checkpoint: Callable[[], None] = config.get("_checkpoint") or (lambda: None)
         for page in page_range:
+            checkpoint()
             page_url = f"{base_url}{separator}page={page}"
             page_urls.append(page_url)
             html = self._get(page_url)
@@ -591,6 +596,13 @@ class HiringCafeConnector(JobSourceConnector):
             for index, hit in enumerate(page_hits):
                 if fetch_details:
                     if str(hit.get("requisition_id")) not in known_detailed:
+                        try:
+                            checkpoint()
+                        except Exception:
+                            # Stopping: save the jobs already detailed on
+                            # this page before giving up the rest.
+                            _flush()
+                            raise
                         detail = self._fetch_description(hit)
                         if detail:
                             for key, value in detail.items():

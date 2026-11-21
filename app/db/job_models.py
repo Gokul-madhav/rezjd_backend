@@ -378,6 +378,11 @@ class SchedulerSetting(TimestampMixin, Base):
     cleanup_max_age_days: Mapped[int] = mapped_column(Integer, nullable=False, default=7, server_default="7")
     cleanup_last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     cleanup_last_summary: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Single-collector lease: only the server process holding a fresh lease
+    # runs scheduled scrapes, so two deployments sharing this database (e.g.
+    # a laptop and production) can never collect at the same time.
+    lease_owner: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    lease_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         CheckConstraint("interval_minutes >= 5 AND interval_minutes <= 10080", name="scheduler_interval_range"),

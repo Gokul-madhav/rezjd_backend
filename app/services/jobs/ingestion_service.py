@@ -42,6 +42,7 @@ from app.services.jobs.failure_classifier import (
     classify_exception,
     in_cooldown,
 )
+from app.services.jobs.run_control import STOPPED_BY_ADMIN, RunCheckpoint, RunStopped
 from app.services.jobs.source_registry import get_connector
 
 logger = logging.getLogger(__name__)
@@ -172,25 +173,26 @@ def _sync_skills(db: Session, pairs: list[tuple[Job, NormalizedJob]], cache: dic
 
 
 def _apply_description(job: Job, item: NormalizedJob) -> None:
-    """Store the HTML description in R2 when available, Postgres otherwise.
+    """Store the HTML description in Postgres, and also in R2 when available.
 
-    A previously uploaded object for this job is deleted when the HTML
-    changes or disappears, so a source that stops sending a description
-    (or switches between R2 enabled/disabled) never leaves an orphan.
+    Postgres always keeps a copy, so a missing or unreachable R2 object can
+    never leave a job without a description. A previously uploaded object is
+    deleted when the HTML changes or disappears, so nothing is orphaned.
     """
     previous_key = job.description_html_r2_key
     html = item.description
     if not html:
+        # The listing came without HTML (e.g. the detail request was skipped
+        # or failed) but the text is the same as what we hold: keep the stored
+        # HTML rather than wiping a good description.
+        same_text = bool(item.description_text) and item.description_text == job.description_text
+        if same_text and (job.description or job.description_html_r2_key):
+            return
         job.description = None
         job.description_html_r2_key = None
     else:
-        key = storage.put_job_description_html(job.id, html)
-        if key:
-            job.description = None
-            job.description_html_r2_key = key
-        else:
-            job.description = html
-            job.description_html_r2_key = None
+        job.description = html
+        job.description_html_r2_key = storage.put_job_description_html(job.id, html)
     if previous_key and previous_key != job.description_html_r2_key:
         storage.delete_job_description_html(previous_key)
 
@@ -321,19 +323,22 @@ def _known_detailed_descriptions(db: Session, source: JobSource) -> dict[str, di
     it can skip a redundant per-job detail request for a job it already
     fully has, reusing this instead of fetching nothing and losing the data.
     """
+    # Read straight from Postgres: downloading every R2 object here meant one
+    # request per stored job on every run (~12k for a large aggregator source).
     known: dict[str, dict[str, Optional[str]]] = {}
-    rows = db.scalars(
-        select(Job).where(
+    rows = db.execute(
+        select(Job.external_id, Job.description, Job.description_text, Job.description_html_r2_key).where(
             Job.source_id == source.id,
             Job.external_id.is_not(None),
             Job.description_text.is_not(None),
         )
     )
-    for job in rows:
-        html = job.description
-        if not html and job.description_html_r2_key:
-            html = storage.get_job_description_html(job.description_html_r2_key)
-        known[job.external_id] = {"description": html, "description_text": job.description_text}
+    for external_id, html, text, r2_key in rows:
+        if not html and r2_key:
+            # HTML only exists in R2 (older rows): let the connector fetch the
+            # detail again instead of downloading it here.
+            continue
+        known[external_id] = {"description": html, "description_text": text}
     return known
 
 
@@ -442,7 +447,16 @@ def run_ingestion(
         except Exception:
             logger.exception("Incremental batch upsert failed for source %s", source.id)
 
+    def _on_pause_change(paused: bool) -> None:
+        _on_progress(
+            run.records_fetched or 0,
+            "Paused by an admin - press Resume to continue." if paused else "Resumed by an admin.",
+        )
+
+    checkpoint = RunCheckpoint(run.id, _on_pause_change)
+
     try:
+        checkpoint()
         connector = get_connector(source.provider)
         cfg = connector.validate_config(source.configuration or {})
         if source.provider == "hiringcafe":
@@ -455,8 +469,14 @@ def run_ingestion(
         if isinstance(stored_validators, dict) and stored_validators:
             # Lets a connector make a conditional request (ETag / Last-Modified).
             cfg["_http_validators"] = dict(stored_validators)
+        # Connectors that make many requests (hiringcafe) call this between
+        # them so an admin can pause or stop the run part-way.
+        cfg["_checkpoint"] = checkpoint
         fetched = connector.fetch_result(cfg, client=client, on_progress=_on_progress, on_batch=_on_batch)
         raw_jobs = fetched.records
+        checkpoint()
+    except RunStopped:
+        return _finish_stopped(db, source, run, counts, errors)
     except (ConnectorConfigError, ConnectorFetchError) as exc:
         return _finish_after_partial_fetch(
             db, source, run, counts, errors, [str(exc)], now,
@@ -524,6 +544,33 @@ def run_ingestion(
             db.rollback()
             logger.exception("Job alert generation failed (ingestion result unaffected)")
     return finished
+
+
+def _finish_stopped(
+    db: Session, source: JobSource, run: JobIngestionRun, counts: dict, errors: list[str],
+) -> JobIngestionRun:
+    """Finish a run an admin stopped. Jobs already saved stay saved; nothing
+    is expired (the listing was not fully read) and the source's health /
+    circuit breaker is left untouched - stopping is not a source failure.
+    """
+    run = db.merge(run)
+    saved = counts["created"] + counts["updated"]
+    run.status = "partial" if saved else "failed"
+    run.failure_class = STOPPED_BY_ADMIN
+    run.completed_at = utcnow()
+    run.records_created = counts["created"]
+    run.records_updated = counts["updated"]
+    run.records_unchanged = counts["unchanged"]
+    run.records_skipped = counts["skipped"]
+    run.records_expired = 0
+    run.error_count = len(errors)
+    run.error_summary = "; ".join(dict.fromkeys(errors))[:4000] or None
+    stopped_note = f"Stopped by an admin. {saved} job(s) saved before stopping."
+    run.notes = "\n".join(p for p in (run.notes, stopped_note) if p)[-4000:]
+    db.commit()
+    db.refresh(run)
+    logger.info("Run %s stopped by an admin (%d saved)", run.id, saved)
+    return run
 
 
 def _finish(
