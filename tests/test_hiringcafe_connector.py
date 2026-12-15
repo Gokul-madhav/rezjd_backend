@@ -8,6 +8,7 @@ from typing import Optional
 import pytest
 
 from app import config as app_config
+from app.services.jobs.base_connector import InvalidJobRecord
 from app.services.jobs.base_connector import ConnectorConfigError, ConnectorFetchError
 from app.services.jobs.hiringcafe_connector import HiringCafeConnector, _RetriesExhausted
 
@@ -558,3 +559,16 @@ def test_save_batch_size_hands_jobs_to_on_batch_in_chunks(monkeypatch, size, exp
 def test_save_batch_size_rejects_bad_values(bad):
     with pytest.raises(ConnectorConfigError):
         CONN.validate_config({"save_batch_size": bad})
+
+
+def test_normalize_job_completes_the_feeds_own_apply_links():
+    """The feed switched from full employer addresses to "/applyclick/..."."""
+    raw = {
+        "requisition_id": "r5", "apply_url": "/applyclick/0/r5",
+        "job_information": {"title": "Backend Engineer"}, "v5_processed_job_data": {"company_name": "Acme"},
+    }
+    cfg = CONN.validate_config({})
+    assert CONN.normalize_job(raw, cfg).application_url == "https://hiringcafe.com/applyclick/0/r5"
+    for bad in ("//evil.example/x", "javascript:alert(1)", "", None):
+        with pytest.raises(InvalidJobRecord):
+            CONN.normalize_job({**raw, "apply_url": bad}, cfg)

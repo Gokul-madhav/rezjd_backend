@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 
 # Must run before `import main` / `import app.config`.
+os.environ["REZJD_ENV"] = "local"
 os.environ["REZJD_STORE"] = "memory"
 os.environ["APP_ENV"] = "development"
 os.environ["RATE_LIMIT_ENABLED"] = "false"

@@ -12,12 +12,13 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
-from dotenv import load_dotenv
 from sqlalchemy import create_engine, pool
 
 # Make the backend package importable when running `alembic` from this folder.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-load_dotenv()
+from app.environment import load_environment  # noqa: E402
+
+load_environment()
 
 from app.db import models  # noqa: E402,F401  (register all tables)
 from app.db.base import Base  # noqa: E402

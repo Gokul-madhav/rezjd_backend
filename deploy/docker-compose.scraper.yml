@@ -14,12 +14,13 @@ services:
     # Keeps a heavy scrape from starving an API on the same machine.
     cpus: "${SCRAPER_CPUS:-0.5}"
     environment:
+      REZJD_ENV: production
       APP_ENV: production
       DEBUG: "false"
     volumes:
       - type: bind
-        source: ../.env
-        target: /app/.env
+        source: ../environments.secrets.json
+        target: /app/environments.secrets.json
         read_only: true
         bind:
           create_host_path: false

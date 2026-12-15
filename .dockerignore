@@ -1,5 +1,6 @@
 # Secrets: never bake these into an image. They are mounted at run time.
 secrets
+environments.secrets.json
 **/.env
 **/.env.*
 *.env

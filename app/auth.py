@@ -6,6 +6,7 @@ request body or URL are never treated as proof of ownership.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -19,6 +20,12 @@ from app.services.firebase import FirebaseUnavailable, get_app
 logger = logging.getLogger(__name__)
 
 _bearer = HTTPBearer(auto_error=False)
+
+# A valid token stays usable for up to an hour after its account is disabled,
+# deleted or signed out everywhere. Firebase is asked again at this interval.
+REVOCATION_CHECK_SECONDS = 300.0
+_revocation_lock = threading.Lock()
+_revocation_checked: dict[tuple[str, int], float] = {}
 
 
 @dataclass(frozen=True)
@@ -92,6 +99,44 @@ def verify_firebase_token(token: str) -> dict[str, Any]:
     return claims
 
 
+def ensure_not_revoked(token: str, claims: dict[str, Any], *, strict: bool) -> None:
+    """Refuse tokens of disabled, deleted or signed-out accounts.
+
+    The result is remembered briefly because this needs a call to Firebase. If
+    Firebase cannot answer, ordinary users continue on their already verified
+    token; administrators (``strict``) are refused until it can.
+    """
+    uid = str(claims.get("uid") or claims.get("sub") or "")
+    key = (uid, int(claims.get("auth_time") or 0))
+    now = time.monotonic()
+    with _revocation_lock:
+        checked = _revocation_checked.get(key)
+        if checked is not None and now - checked < REVOCATION_CHECK_SECONDS:
+            return
+    from firebase_admin import auth as firebase_auth
+    try:
+        firebase_auth.verify_id_token(token, app=get_app(), check_revoked=True)
+    except (
+        firebase_auth.InvalidIdTokenError,  # includes revoked tokens
+        firebase_auth.UserDisabledError,
+        firebase_auth.UserNotFoundError,
+    ) as exc:
+        logger.info("Rejected revoked session (%s)", type(exc).__name__)
+        raise _unauthorized("Your session has expired. Please sign in again.") from exc
+    except Exception as exc:
+        logger.warning("Account status check unavailable (%s)", type(exc).__name__)
+        if strict:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authentication service is temporarily unavailable.",
+            ) from exc
+        return
+    with _revocation_lock:
+        if len(_revocation_checked) > 10_000:
+            _revocation_checked.clear()
+        _revocation_checked[key] = now
+
+
 def get_current_user(
     request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
@@ -107,6 +152,7 @@ def get_current_user(
     email = claims.get("email")
     email_verified = bool(claims.get("email_verified", False))
     admin = _is_admin(uid, email if isinstance(email, str) else None, claims)
+    ensure_not_revoked(credentials.credentials, claims, strict=admin)
 
     # Available to route handlers without re-parsing the token.
     request.state.uid = uid

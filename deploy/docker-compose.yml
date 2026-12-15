@@ -11,7 +11,8 @@ services:
     init: true
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     environment:
-      # These win over the values in .env.
+      # These win over the values in environments.json.
+      REZJD_ENV: production
       APP_ENV: production
       DEBUG: "false"
       REZJD_STORE: firebase
@@ -20,10 +21,10 @@ services:
       # one IP address and one rate limit.
       FORWARDED_ALLOW_IPS: "*"
     volumes:
-      # Mounted as a file so python-dotenv parses it exactly as it does locally.
+      # Keys and passwords: never part of the image.
       - type: bind
-        source: ../.env
-        target: /app/.env
+        source: ../environments.secrets.json
+        target: /app/environments.secrets.json
         read_only: true
         bind:
           create_host_path: false

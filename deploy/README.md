@@ -24,12 +24,13 @@ cp deploy/.env.example deploy/.env    # set API_DOMAIN
 
 ```powershell
 cd D:\personal\rezjd\rezjd_backend
-scp -i <key.pem> .env ubuntu@<elastic-ip>:~/rezjd_backend/.env
+scp -i <key.pem> environments.secrets.json ubuntu@<elastic-ip>:~/rezjd_backend/environments.secrets.json
 scp -i <key.pem> -r secrets ubuntu@<elastic-ip>:~/rezjd_backend/
 ```
 
 `APP_ENV=production` and `DEBUG=false` are forced by `docker-compose.yml`, so
-the development values in that file do not matter on the server.
+only the `production` part of that file is used on the server. Delete the `local`
+part there if it ever holds different keys.
 
 ## 4. Deploy
 
@@ -45,7 +46,7 @@ migrations to the database in `DATABASE_URL`.
 
 Without this, a buyer who closes the page right after paying gets nothing.
 
-1. Make a random secret: `openssl rand -hex 32`. Put it in `.env` as
+1. Make a random secret: `openssl rand -hex 32`. Put it in `environments.secrets.json`, under `production`, as
    `RAZORPAY_WEBHOOK_SECRET` and run `deploy.sh` again.
 2. Razorpay Dashboard (Live mode) -> Webhooks -> Add new webhook:
    - URL: `https://<your API domain>/payment/webhook`
@@ -83,7 +84,7 @@ docker compose -f deploy/docker-compose.scraper.yml logs -f
 It is limited to half a CPU; set `SCRAPER_CPUS` in `deploy/.env` to change that.
 After `git pull`, run the same `up -d --build` command to update it.
 
-On a separate machine, its `.env` needs only `DATABASE_URL`, `R2_*`, `ADMIN_*`
+On a separate machine, its `environments.secrets.json` needs only `DATABASE_URL`, `R2_*`, `ADMIN_*`
 and any `JOB_*`, `HIRINGCAFE_*` or `CAREER_*` settings. Leave the OpenAI,
 Razorpay and Firebase secrets off it. `R2_*` must match the API's values.
 
@@ -95,7 +96,7 @@ is started it waits, and takes over within about 3 minutes if the first dies.
 ```bash
 git pull && bash deploy/deploy.sh                 # update
 cd deploy && docker compose logs -f api           # logs
-cd deploy && docker compose restart api           # after editing .env
+cd deploy && docker compose restart api           # after editing environments.secrets.json
 ```
 
 Roll back: `git checkout <old-commit> && bash deploy/deploy.sh`. This does not

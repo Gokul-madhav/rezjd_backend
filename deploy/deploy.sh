@@ -6,10 +6,10 @@ cd "$(dirname "$0")"
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
 [ "$(id -u)" -ne 0 ] || fail "run as the normal login user, not root or sudo."
-[ -f ../.env ] || fail "missing .env in the backend folder."
+[ -f ../environments.secrets.json ] || fail "missing environments.secrets.json in the backend folder."
 [ -f .env ] || fail "missing deploy/.env (copy deploy/.env.example)."
 [ -d ../secrets ] || fail "missing secrets/ folder (Firebase service account)."
-chmod 600 ../.env
+chmod 600 ../environments.secrets.json
 chmod 700 ../secrets
 
 # The container runs as this user so it can read the private files above.

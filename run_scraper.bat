@@ -1,6 +1,6 @@
 @echo off
 setlocal
-REM Runs the RezJd scraper engine on this PC. Needs only this folder and its .env.
+REM Runs the RezJd scraper engine on this PC. Needs only this folder and its environments.secrets.json.
 REM Close the window or press Ctrl+C to stop it.
 cd /d "%~dp0"
 set "PY="

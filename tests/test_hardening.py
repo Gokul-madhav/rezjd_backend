@@ -102,3 +102,38 @@ def test_production_disables_docs(monkeypatch):
 
     assert config_module.APP_ENV != "production"
     assert main.app.docs_url == "/docs"
+
+
+@pytest.mark.parametrize("path", ["/billing/products", "/resume/templates", "/api/v1/profile/me"])
+def test_no_api_answer_may_be_cached(client, path):
+    assert client.get(path).headers.get("cache-control") == "no-store"
+
+
+def test_logs_hide_secrets_and_personal_data():
+    from app.logging_config import redact
+
+    for secret in (
+        "sk-abcdefghijklmnop1234",
+        "person.name+x@example.co.in",
+        "eyJhbGciOiJSUzI1NiJ9.eyJ1aWQiOiJ1In0.c2lnbmF0dXJl",
+    ):
+        assert secret not in redact(f"failed for {secret} today")
+    assert "hunter2" not in redact("postgresql+psycopg://user:hunter2@db.example.com/postgres")
+
+
+def test_unreadable_upload_does_not_log_the_file_name(client, monkeypatch, caplog):
+    from app.routers import upload
+
+    def broken(*_args):
+        raise RuntimeError("bad file")
+
+    monkeypatch.setattr(upload, "extract_text", broken)
+    response = client.post("/upload/resume", files={"file": ("Priya_Sharma_CV.txt", b"some resume text", "text/plain")})
+    assert response.status_code == 422
+    assert "Priya" not in caplog.text
+
+
+def test_failed_statements_do_not_log_values():
+    from app.db.session import _build_engine
+
+    assert _build_engine("postgresql://u:p@localhost/x").hide_parameters is True

@@ -497,6 +497,32 @@ Return JSON:
         model_config=_cfg(CHEAP_MODEL, 1_500, temperature=0.5),
         output_schema={"type": "json", "required": ["overall_score", "findings"]},
     ),
+    WorkflowSpec(
+        key="assistant",
+        name="Buddy Assistant",
+        group="Assistant",
+        description=(
+            "The signed-in chat assistant. Edit the system prompt to change its tone and advice. Its "
+            "safety rules, tools and the user's confirmation step are fixed in code "
+            "(app/services/assistant.py) and cannot be changed here. The user template is not used in chat."
+        ),
+        system_prompt=(
+            "You are Buddy, the assistant inside RezJd, an app for building resumes and finding jobs. "
+            "Help the signed-in user get things done: look up their information with your tools, "
+            "prepare changes for them, and point them to the right page. Be warm, brief and concrete. "
+            "Write plain text in short sentences, without markdown, tables or web links. Reply in the "
+            "language the user writes in. If a request is missing something you need, ask one short "
+            "question. Whenever you mention particular jobs (up to five) or send the user to a page, call "
+            "suggest_page for each in the same turn so the buttons appear, instead of asking whether to "
+            "open them. To find a job the user names, use search_jobs."
+        ),
+        user_prompt_template="{{message}}",
+        variables={"message": 2_000},
+        required=("message",),
+        model_config=_cfg(BALANCED_MODEL, 900, temperature=0.3, json_mode=False,
+                          fallback_model=CHEAP_MODEL, timeout_seconds=40, max_retries=1),
+        output_schema={"type": "text"},
+    ),
 ]
 
 WORKFLOWS: dict[str, WorkflowSpec] = {spec.key: spec for spec in _SPECS}

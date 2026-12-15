@@ -707,7 +707,12 @@ class HiringCafeConnector(JobSourceConnector):
 
         title = clean_text(job_info.get("title") or job_info.get("job_title_raw"), 300)
         company = clean_text(v5.get("company_name") or attributed.get("name"), 200)
-        apply_url = safe_url(raw.get("apply_url"))
+        apply_url = str(raw.get("apply_url") or "").strip()
+        if apply_url.startswith("/") and not apply_url.startswith("//"):
+            # Since December 2026 the feed gives its own redirect ("/applyclick/...")
+            # instead of the employer's full address.
+            apply_url = BASE_URL + apply_url
+        apply_url = safe_url(apply_url)
         if not title or not company or not apply_url:
             raise InvalidJobRecord("RezJd aggregator hit missing title, company or apply_url.")
 

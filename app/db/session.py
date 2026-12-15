@@ -133,6 +133,7 @@ def _build_engine(raw_url: str) -> Engine:
         return create_engine(
             url,
             echo=config.DATABASE_ECHO,
+            hide_parameters=True,
             poolclass=StaticPool if ":memory:" in url else None,
             connect_args=connect_args,
         )
@@ -150,6 +151,8 @@ def _build_engine(raw_url: str) -> Engine:
     return create_engine(
         url,
         echo=config.DATABASE_ECHO,
+        # Failed statements are logged without the values (names, resumes).
+        hide_parameters=True,
         pool_size=config.DATABASE_POOL_SIZE,
         max_overflow=config.DATABASE_MAX_OVERFLOW,
         pool_timeout=config.DATABASE_POOL_TIMEOUT_SECONDS,

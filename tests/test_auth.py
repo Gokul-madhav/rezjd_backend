@@ -52,6 +52,10 @@ def test_valid_token_builds_identity(monkeypatch):
         "verify_firebase_token",
         lambda token: {"uid": "uid-1", "email": "Person@Example.com"},
     )
+    checks = []
+    monkeypatch.setattr(
+        auth_module, "ensure_not_revoked", lambda token, claims, strict: checks.append(strict)
+    )
     user = get_current_user(
         _request(),
         HTTPAuthorizationCredentials(scheme="Bearer", credentials="token"),
@@ -59,6 +63,7 @@ def test_valid_token_builds_identity(monkeypatch):
     assert user.uid == "uid-1"
     assert user.email == "Person@Example.com"
     assert user.admin is False
+    assert checks == [False]  # the account status is checked on every request
 
 
 def test_missing_credentials_are_rejected():
@@ -157,3 +162,53 @@ def test_admin_analytics_allowed_for_admin(client, auth_as):
     response = client.get("/admin/analytics")
     assert response.status_code == 200
     assert set(response.json()) >= {"visits", "events", "resumes", "logins"}
+
+
+# --- accounts that were disabled, deleted or signed out everywhere ----------
+
+def _status_check(monkeypatch, outcome):
+    """Make Firebase answer the account-status check with ``outcome``."""
+    calls = []
+
+    def verify(token, app=None, check_revoked=False):
+        calls.append(check_revoked)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return {}
+
+    monkeypatch.setattr(auth_module, "get_app", lambda: object())
+    monkeypatch.setattr("firebase_admin.auth.verify_id_token", verify)
+    monkeypatch.setattr(auth_module, "_revocation_checked", {})
+    return calls
+
+
+def test_disabled_and_signed_out_accounts_are_refused(monkeypatch):
+    from firebase_admin import auth as firebase_auth
+
+    for error in (
+        firebase_auth.UserDisabledError("disabled"),
+        firebase_auth.RevokedIdTokenError("revoked"),
+        firebase_auth.UserNotFoundError("deleted"),
+    ):
+        _status_check(monkeypatch, error)
+        with pytest.raises(HTTPException) as exc:
+            auth_module.ensure_not_revoked("t", {"uid": "u", "auth_time": 1}, strict=False)
+        assert exc.value.status_code == 401
+
+
+def test_account_status_is_remembered_briefly(monkeypatch):
+    calls = _status_check(monkeypatch, None)
+    for _ in range(3):
+        auth_module.ensure_not_revoked("t", {"uid": "u", "auth_time": 1}, strict=False)
+    assert calls == [True]
+    # A new sign-in is checked on its own.
+    auth_module.ensure_not_revoked("t", {"uid": "u", "auth_time": 2}, strict=False)
+    assert calls == [True, True]
+
+
+def test_status_outage_blocks_admins_but_not_users(monkeypatch):
+    _status_check(monkeypatch, ConnectionError("down"))
+    auth_module.ensure_not_revoked("t", {"uid": "u", "auth_time": 1}, strict=False)
+    with pytest.raises(HTTPException) as exc:
+        auth_module.ensure_not_revoked("t", {"uid": "a", "auth_time": 1}, strict=True)
+    assert exc.value.status_code == 503

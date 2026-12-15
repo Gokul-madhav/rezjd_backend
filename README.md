@@ -34,10 +34,15 @@ cd E:\Vyoma\rezjd\rezjd_backend
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
-Copy-Item .env.example .env
+Copy-Item environments.secrets.example.json environments.secrets.json
 ```
 
-Fill in `.env` (never commit it). At minimum for authenticated features:
+Normal settings are in `environments.json`: `shared` applies everywhere, `local`
+on the computers named in `local_computers`, and `production` everywhere else
+(`REZJD_ENV=local` or `production` overrides that). An old `.env` still works, but
+only for settings missing from these files.
+
+Fill in the keys in `environments.secrets.json` (never commit it). At minimum for authenticated features:
 
 ```dotenv
 APP_ENV=development

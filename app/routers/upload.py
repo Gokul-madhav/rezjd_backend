@@ -48,7 +48,8 @@ def _extract(filename: str, data: bytes) -> str:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception:
-        logger.exception("Text extraction failed for %s", filename)
+        # File names usually contain the person's name, so only the type is logged.
+        logger.exception("Text extraction failed (%s)", filename.rsplit(".", 1)[-1][:8])
         raise HTTPException(
             status_code=422,
             detail="Could not read the contents of this file. Please try another file.",

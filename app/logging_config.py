@@ -12,7 +12,11 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)(api[_-]?key\s*[:=]\s*)[^\s,;]+"),
     re.compile(r"(?i)(razorpay[_-]?key[_-]?secret\s*[:=]\s*)[^\s,;]+"),
     re.compile(r"(?i)(razorpay_signature\s*[:=]\s*)[^\s,;]+"),
-    re.compile(r"(?i)(sk-[A-Za-z0-9_\-]{8,})"),
+    re.compile(r"(?i)sk-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"(?i)(postgres(?:ql)?(?:\+\w+)?://[^:/\s]+:)[^@\s]+"),
+    # Sign-in tokens (JWT) and email addresses, wherever they appear.
+    re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"),
+    re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+"),
 )
 
 

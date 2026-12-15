@@ -513,6 +513,54 @@ class AppStore:
 
         self.db.transaction("aiUsage/roast", mutate)
 
+    def use_assistant(self, uid: str) -> None:
+        """Count one assistant message against the user's and the site's day."""
+
+        def count_user(current: Any) -> Any:
+            user = _as_dict(current)
+            self._count_daily(user, "assistant", config.ASSISTANT_DAILY_PER_USER)
+            return user
+
+        today = self._today()
+
+        def count_site(current: Any) -> Any:
+            usage = _as_dict(current)
+            count = _as_int(usage.get("count"), 0) if usage.get("day") == today else 0
+            if count >= config.ASSISTANT_DAILY_TOTAL:
+                raise UsageLimitReached("Buddy is very busy today. Please come back tomorrow.")
+            return {"day": today, "count": count + 1}
+
+        self.db.transaction(_user_path(uid), count_user)
+        self.db.transaction("aiUsage/assistant", count_site)
+
+    def save_assistant_action(self, uid: str, action_id: str, action: dict[str, Any], keep: int) -> None:
+        """Hold a proposed change until the user confirms it (newest ``keep`` only)."""
+        now = _now_ms()
+
+        def mutate(current: Any) -> Any:
+            actions = {
+                key: value for key, value in _as_dict(current).items()
+                if _as_int(_as_dict(value).get("expires_at")) > now
+            }
+            actions[action_id] = action
+            newest = sorted(actions, key=lambda key: _as_int(actions[key].get("expires_at")))[-keep:]
+            return {key: actions[key] for key in newest}
+
+        self.db.transaction(f"assistantActions/{uid}", mutate)
+
+    def take_assistant_action(self, uid: str, action_id: str) -> Optional[dict[str, Any]]:
+        """Remove and return a proposed change, so it can be used only once."""
+        taken: dict[str, Any] = {}
+
+        def mutate(current: Any) -> Any:
+            taken.clear()
+            actions = _as_dict(current)
+            taken.update(_as_dict(actions.pop(action_id, None)))
+            return actions
+
+        self.db.transaction(f"assistantActions/{uid}", mutate)
+        return taken if _as_int(taken.get("expires_at")) > _now_ms() else None
+
     def _count_daily(self, user: dict[str, Any], bucket: str, limit: int) -> None:
         """Add one to a per-user daily counter.  Caller holds the user transaction."""
         today = self._today()

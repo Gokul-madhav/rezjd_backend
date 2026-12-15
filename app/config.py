@@ -11,9 +11,9 @@ import logging
 import os
 from typing import Iterable
 
-from dotenv import load_dotenv
+from app.environment import load_environment
 
-load_dotenv()
+load_environment()
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +207,10 @@ AI_DAILY_REPAIRS_PER_USER = _env_int("AI_DAILY_REPAIRS_PER_USER", 20, minimum=0)
 # Resume Roast is public: limit each visitor and the whole site per day (UTC).
 ROAST_DAILY_PER_VISITOR = _env_int("ROAST_DAILY_PER_VISITOR", 20, minimum=1)
 ROAST_DAILY_TOTAL = _env_int("ROAST_DAILY_TOTAL", 500, minimum=0)
+# Buddy, the signed-in assistant: free for users, so its cost is bounded per
+# user and for the whole site per day (UTC). 0 switches it off.
+ASSISTANT_DAILY_PER_USER = _env_int("ASSISTANT_DAILY_PER_USER", 60, minimum=0)
+ASSISTANT_DAILY_TOTAL = _env_int("ASSISTANT_DAILY_TOTAL", 3000, minimum=0)
 
 # ---------------------------------------------------------------------------
 # Rate limiting (in-process; see docs for multi-instance limitations)
@@ -228,6 +232,7 @@ FOUNDING_RENEWAL_DAYS = _env_int("FOUNDING_RENEWAL_DAYS", 365, minimum=1, maximu
 FOUNDING_SPOTS = _env_int("FOUNDING_SPOTS", 300, minimum=1, maximum=1_000_000)
 RATE_LIMIT_JOBS_PER_MINUTE = _env_int("RATE_LIMIT_JOBS_PER_MINUTE", 120, minimum=1)
 RATE_LIMIT_ROAST_PER_MINUTE = _env_int("RATE_LIMIT_ROAST_PER_MINUTE", 6, minimum=1)
+RATE_LIMIT_ASSISTANT_PER_MINUTE = _env_int("RATE_LIMIT_ASSISTANT_PER_MINUTE", 10, minimum=1)
 
 
 def _env_float(name: str, default: float, *, minimum: float = 0.0, maximum: float = 1.0) -> float:

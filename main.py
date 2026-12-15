@@ -29,6 +29,7 @@ from app.routers import (
     admin_ai,
     admin_jobs,
     analyze,
+    assistant,
     billing,
     career,
     dashboard,
@@ -240,8 +241,9 @@ async def request_logging(request: Request, call_next: Callable[[Request], Await
         elapsed_ms,
         client,
     )
-    if request.url.path.startswith(("/admin", "/billing", "/payment", "/api/v1")):
-        response.headers.setdefault("Cache-Control", "no-store")
+    # Most answers hold someone's resume, profile or payments, so browsers and
+    # proxies must not keep a copy of any of them.
+    response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -307,6 +309,7 @@ app.include_router(jobs.router, prefix="/api/v1")
 app.include_router(admin_jobs.router, prefix="/api/v1")
 app.include_router(admin_ai.router, prefix="/api/v1")
 app.include_router(dashboard.router, prefix="/api/v1")
+app.include_router(assistant.router, prefix="/api/v1")
 
 
 @app.get("/")
