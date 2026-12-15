@@ -29,8 +29,10 @@ from app.db.session import (
     normalize_database_url,
     reset_test_engine,
 )
+from app.auth import get_current_user
 from app.deps import get_db
 from app.services.career import normalize_skill_name
+from tests.conftest import seed_analysis
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
@@ -471,6 +473,10 @@ def _generate(client, **overrides):
         "source_resume_filename": "../../secret/resume.pdf",
     }
     body.update(overrides)
+    uid = main.app.dependency_overrides[get_current_user]().uid
+    body["operation_id"] = seed_analysis(
+        uid, f"op_{uuid.uuid4().hex}", body["resume_text"], body["jd_text"]
+    )
     return client.post("/resume/generate", json=body)
 
 

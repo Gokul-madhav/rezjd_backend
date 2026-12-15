@@ -7,8 +7,9 @@ from sqlalchemy.orm import Session
 
 from app import config
 from app.ai.engine import AIContext
+from app.ai_access import require_paid_step
 from app.auth import AuthUser, get_current_user
-from app.deps import get_optional_db, get_or_create_db_user
+from app.deps import get_optional_db, get_or_create_db_user, get_store_dep
 from app.models import (
     CompileResumeRequest,
     GenerateResumeRequest,
@@ -27,6 +28,7 @@ from app.services.gpt_service import (
     resume_integrity_warnings,
 )
 from app.services.latex_compiler import compile_latex
+from app.services.store import AppStore
 from app.services.suggestions import link_to_version
 from app.services.templates import list_templates
 
@@ -49,12 +51,14 @@ def get_templates():
 async def generate_resume(
     payload: GenerateResumeRequest,
     user: AuthUser = Depends(get_current_user),
+    store: AppStore = Depends(get_store_dep),
     db: Optional[Session] = Depends(get_optional_db),
 ):
     """
     Generate LaTeX source + updated ATS/match scores in parallel.
 
-    Authenticated and rate-limited; not billed (analysis is the billable step).
+    Not billed on its own: it is part of the paid analysis named by
+    ``operation_id``, which must have been run on the same documents.
 
     When PostgreSQL is configured, a successful generation is also recorded in
     the Resume Library.  Persistence is deliberately best-effort: a database
@@ -63,6 +67,9 @@ async def generate_resume(
     """
     if not payload.resume_text.strip():
         raise HTTPException(status_code=400, detail="resume_text is empty.")
+    await require_paid_step(
+        store, user.uid, payload.operation_id, "generate", payload.resume_text, payload.jd_text
+    )
 
     # Only suggestions the user approved enter the resume. The list is the
     # client's accepted set; anything still marked rejected or awaiting
@@ -179,6 +186,7 @@ async def generate_resume(
 async def compile_resume(
     payload: CompileResumeRequest,
     user: AuthUser = Depends(get_current_user),
+    store: AppStore = Depends(get_store_dep),
 ):
     """
     Compile LaTeX source into a PDF.
@@ -196,8 +204,14 @@ async def compile_resume(
             detail="Invalid LaTeX: missing \\begin{document}.",
         )
 
+    async def limited_repair(error_log: str, broken_source: str) -> str:
+        # Over the daily limit this raises, and the compiler reports the
+        # original LaTeX error instead of calling the model.
+        await asyncio.to_thread(store.use_latex_repair, user.uid)
+        return await repair_latex(error_log, broken_source)
+
     try:
-        result = await compile_latex(source, repair_latex)
+        result = await compile_latex(source, limited_repair)
     except Exception:
         logger.exception("LaTeX compilation crashed")
         raise HTTPException(

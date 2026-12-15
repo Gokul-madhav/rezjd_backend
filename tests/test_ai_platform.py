@@ -14,7 +14,7 @@ from app.ai.workflows import BUILTIN_LABEL, WORKFLOWS, list_workflows
 from app.db.ai_models import AIPromptAssignment, AIPromptAuditLog, AIUsageLog, ResumeSuggestion
 from app.models import QAPair
 from app.services import gpt_service
-from tests.conftest import seed_user
+from tests.conftest import seed_analysis, seed_user
 from tests.sample_docs import JD, RESUME
 
 ANALYSIS_JSON = {
@@ -447,6 +447,7 @@ def api(client, sql_engine, fake_model):
 
 def _generate(api, auth_as, uid="user-1"):
     auth_as(uid, email=f"{uid}@example.com")
+    seed_analysis(uid, f"op_{uid}_batch01", RESUME, JD)
     response = api.post("/suggestions/", json={
         "resume_text": RESUME, "jd_text": JD, "qa_pairs": [], "operation_id": f"op_{uid}_batch01",
     })
@@ -496,7 +497,7 @@ def test_regenerate_updates_the_stored_suggestion_and_resets_its_decision(api, a
     response = api.post("/suggestions/rewrite", json={
         "original": rewrite["original"], "section": rewrite["section"], "style": "technical",
         "previous_attempt": rewrite["suggestion"], "resume_text": RESUME, "jd_text": JD,
-        "suggestion_id": rewrite["id"],
+        "suggestion_id": rewrite["id"], "operation_id": data["batch_id"],
     })
     assert response.status_code == 200, response.text
     body = response.json()
@@ -517,6 +518,7 @@ def test_generate_drops_rejected_suggestions(api, auth_as, monkeypatch):
     auth_as("user-1")
     body = {
         "resume_text": RESUME, "jd_text": JD, "template_id": "professional",
+        "operation_id": seed_analysis("user-1", "op_generate_01", RESUME, JD),
         "analysis_breakdown": {"ats": ANALYSIS_JSON["ats"], "match": ANALYSIS_JSON["match"]},
         "accepted_suggestions": [
             {"id": "a", "section": "Skills", "suggestion": "Keep me", "status": "accepted"},

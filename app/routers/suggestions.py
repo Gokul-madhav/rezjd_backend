@@ -1,7 +1,6 @@
 """Resume enhancement suggestions: generation, regeneration and approval."""
 import asyncio
 import logging
-import uuid
 from typing import List, Literal, Optional
 from uuid import UUID
 
@@ -11,13 +10,21 @@ from sqlalchemy.orm import Session
 
 from app import config
 from app.ai.engine import AIContext, AITaskDisabled, get_settings
+from app.ai_access import require_paid_step
 from app.auth import AuthUser, get_current_user
 from app.db.models import User
-from app.deps import get_current_db_user, get_db, get_optional_db, get_or_create_db_user
+from app.deps import (
+    get_current_db_user,
+    get_db,
+    get_optional_db,
+    get_or_create_db_user,
+    get_store_dep,
+)
 from app.models import Suggestion, SuggestionsRequest, SuggestionsResponse
 from app.rate_limit import user_rate_limit
 from app.services import suggestions as suggestion_service
 from app.services.gpt_service import REWRITE_STYLES, generate_suggestions, rewrite_sentence
+from app.services.store import AppStore
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +36,7 @@ _gpt_limit = Depends(user_rate_limit("gpt", config.RATE_LIMIT_GPT_PER_MINUTE))
 async def get_suggestions(
     payload: SuggestionsRequest,
     user: AuthUser = Depends(get_current_user),
+    store: AppStore = Depends(get_store_dep),
     db: Optional[Session] = Depends(get_optional_db),
 ):
     """Generate sentence rewrites, grounded additions and structural suggestions.
@@ -37,7 +45,10 @@ async def get_suggestions(
     is applied until the user accepts it. When the database is available the
     set is stored so decisions survive a refresh.
     """
-    batch_id = payload.operation_id or uuid.uuid4().hex
+    await require_paid_step(
+        store, user.uid, payload.operation_id, "suggestions", payload.resume_text, payload.jd_text
+    )
+    batch_id = payload.operation_id
     try:
         response = await asyncio.to_thread(
             generate_suggestions,
@@ -100,9 +111,10 @@ class RewriteResponse(BaseModel):
 async def regenerate_suggestion(
     payload: RewriteRequest,
     user: AuthUser = Depends(get_current_user),
+    store: AppStore = Depends(get_store_dep),
     db: Optional[Session] = Depends(get_optional_db),
 ):
-    """Regenerate one sentence rewrite in the chosen style (not billed)."""
+    """Regenerate one sentence rewrite in the chosen style (part of a paid analysis)."""
     if not get_settings().get("features", {}).get("suggestion_regenerate", True):
         raise HTTPException(status_code=404, detail="Regeneration is currently unavailable.")
     row = None
@@ -113,6 +125,9 @@ async def regenerate_suggestion(
         except suggestion_service.SuggestionNotFound as exc:
             raise HTTPException(status_code=404, detail="Suggestion not found.") from exc
 
+    await require_paid_step(
+        store, user.uid, payload.operation_id, "rewrite", payload.resume_text, payload.jd_text
+    )
     answers = "\n".join(a for a in payload.answers if a)[:12_000]
     try:
         result = await asyncio.to_thread(

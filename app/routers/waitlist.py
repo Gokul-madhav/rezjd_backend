@@ -18,6 +18,7 @@ from app.deps import get_store_dep
 from app.rate_limit import public_rate_limit, user_rate_limit
 from app.services import payments
 from app.services.email_policy import is_disposable_email, normalize_email
+from app.services.fulfilment import fulfil_order
 from app.services.payment_catalog import get_product
 from app.services.store import AppStore, OrderNotFound
 
@@ -257,17 +258,13 @@ async def founding_verify(payload: GuestVerifyRequest, store: AppStore = Depends
         raise fail
 
     try:
-        store.record_guest_purchase(email, payload.razorpay_order_id, product)
+        await asyncio.to_thread(fulfil_order, store, order, payload.razorpay_payment_id)
     except Exception as exc:
         logger.exception("Could not record founding purchase %s", payload.razorpay_order_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Payment succeeded but saving it is delayed. Please contact support.",
         ) from exc
-    try:
-        store.mark_order_paid(payload.razorpay_order_id, payload.razorpay_payment_id)
-    except Exception:
-        logger.exception("Could not mark founding order paid: %s", payload.razorpay_order_id)
 
     return GuestVerifyResponse(verified=True, product_id=str(product.get("id")), email=email)
 

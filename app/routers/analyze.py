@@ -15,6 +15,7 @@ from app.services.store import (
     InsufficientBalance,
     InvalidOperationId,
     OperationInFlight,
+    input_fingerprint,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,8 @@ async def analyze(
             payload.operation_id,
             kind="analysis",
             cost=1,
+            # Ties the follow-up steps to these documents (see app/ai_access.py).
+            metadata={"input": input_fingerprint(payload.resume_text, payload.jd_text)},
         )
     except InvalidOperationId as exc:
         raise HTTPException(status_code=400, detail="Invalid operation id.") from exc

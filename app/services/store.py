@@ -7,6 +7,7 @@ payment-success flag.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -48,6 +49,14 @@ class OrderNotFound(BillingError):
     pass
 
 
+class AnalysisRequired(BillingError):
+    """A follow-up AI step was requested without a matching paid analysis."""
+
+
+class UsageLimitReached(BillingError):
+    """A per-analysis or daily AI allowance is used up (message is user-safe)."""
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -72,12 +81,68 @@ def email_key(email: str) -> str:
     return _EMAIL_KEY_RE.sub(",", email.strip().lower())
 
 
+def input_fingerprint(resume_text: str, jd_text: str) -> str:
+    """Identify one resume + job description pair, ignoring whitespace changes."""
+    parts = (" ".join((text or "").split()) for text in (resume_text, jd_text))
+    return hashlib.sha256("\x00".join(parts).encode("utf-8", "replace")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Plans
+#
+# A user can hold several plans at once.  ``subscription`` is the plan in use,
+# in the shape clients have always read; any others sit beside it under
+# ``subscription.otherPlans``, keyed by the plan's ``ref``.  Every plan keeps
+# its own expiry and remaining resumes, and the one that expires first is used
+# first so buying another plan never shortens or empties an existing one.
+# ---------------------------------------------------------------------------
+def _plan_usable(plan: dict[str, Any], now: int) -> bool:
+    return (
+        bool(plan.get("planId"))
+        and _as_int(plan.get("expiresAt"), 0) > now
+        and _as_int(plan.get("resumesLeft"), 0) > 0
+    )
+
+
+def _load_plans(subscription: Any) -> list[dict[str, Any]]:
+    """Every stored plan, the current one first.  Each has a unique ``ref``."""
+    current = _as_dict(subscription)
+    others = _as_dict(current.pop("otherPlans", None))
+    plans = []
+    if current.get("planId"):
+        # Plans bought before refs existed.
+        current["ref"] = current.get("ref") or f"plan_{_as_int(current.get('purchasedAt'), 0)}"
+        plans.append(current)
+    for ref, plan in others.items():
+        plan = _as_dict(plan)
+        if plan.get("planId"):
+            plans.append({**plan, "ref": ref})
+    return plans
+
+
+def _arrange_plans(plans: list[dict[str, Any]], now: int) -> Optional[dict[str, Any]]:
+    """Choose the plan to use now and return the ``subscription`` node."""
+    if not plans:
+        return None
+
+    def priority(plan: dict[str, Any]) -> tuple[int, int]:
+        expires = _as_int(plan.get("expiresAt"), 0)
+        if _plan_usable(plan, now):
+            return (0, expires)
+        # Nothing usable: show an unexpired plan, else the latest to expire.
+        return (1, expires) if expires > now else (2, -expires)
+
+    current, *rest = sorted(plans, key=priority)
+    node = dict(current)
+    others = {p["ref"]: p for p in rest if _as_int(p.get("expiresAt"), 0) > now}
+    if others:
+        node["otherPlans"] = others
+    return node
+
+
 def subscription_is_active(subscription: Any, now_ms: Optional[int] = None) -> bool:
-    sub = _as_dict(subscription)
     now = _now_ms() if now_ms is None else now_ms
-    expires_at = _as_int(sub.get("expiresAt"), 0)
-    resumes_left = _as_int(sub.get("resumesLeft"), 0)
-    return bool(sub.get("planId")) and expires_at > now and resumes_left > 0
+    return any(_plan_usable(plan, now) for plan in _load_plans(subscription))
 
 
 @dataclass(frozen=True)
@@ -96,19 +161,24 @@ class FreeCreditResult:
     credits: int
 
 
-def _refund_locked(user: dict[str, Any], operation: dict[str, Any]) -> dict[str, Any]:
+def _refund_locked(
+    user: dict[str, Any], operation: dict[str, Any], now: int
+) -> dict[str, Any]:
     """Refund a processing operation.  Caller holds the user transaction."""
     source = operation.get("source")
     charged = _as_int(operation.get("charged"), 0)
     if source == "credits" and charged > 0:
         user["credits"] = _as_int(user.get("credits"), 0) + charged
     elif source == "subscription":
-        sub = _as_dict(user.get("subscription"))
-        if sub.get("planId"):
-            limit = _as_int(sub.get("resumeLimit"), 0)
-            left = _as_int(sub.get("resumesLeft"), 0) + 1
-            sub["resumesLeft"] = min(limit, left) if limit > 0 else left
-            user["subscription"] = sub
+        plans = _load_plans(user.get("subscription"))
+        # Operations started before refs existed belong to the current plan.
+        ref = operation.get("plan_ref") or (plans[0]["ref"] if plans else None)
+        plan = next((p for p in plans if p["ref"] == ref), None)
+        if plan is not None:
+            limit = _as_int(plan.get("resumeLimit"), 0)
+            left = _as_int(plan.get("resumesLeft"), 0) + 1
+            plan["resumesLeft"] = min(limit, left) if limit > 0 else left
+            user["subscription"] = _arrange_plans(plans, now)
     return user
 
 
@@ -127,10 +197,10 @@ class AppStore:
     # ------------------------------------------------------------------
     def get_user_state(self, uid: str) -> dict[str, Any]:
         user = _as_dict(self.db.get(_user_path(uid)))
-        subscription = user.get("subscription")
+        subscription = _arrange_plans(_load_plans(user.get("subscription")), _now_ms())
         return {
             "credits": _as_int(user.get("credits"), 0),
-            "subscription": subscription if isinstance(subscription, dict) else None,
+            "subscription": subscription,
             "subscription_active": subscription_is_active(subscription),
         }
 
@@ -237,17 +307,19 @@ class AppStore:
                                        charged=_as_int(existing.get("charged"), 0))
                         return user
                     # Stale lease: refund, then charge again below.
-                    user = _refund_locked(user, existing)
+                    user = _refund_locked(user, existing, now)
                     operations = _as_dict(user.get("operations"))
                 elif status in {"reversed", "rejected"}:
                     # A retry after a refund is a new charge.
                     pass
 
-            sub = _as_dict(user.get("subscription"))
-            if subscription_is_active(sub, now):
-                left = _as_int(sub.get("resumesLeft"), 0)
-                sub["resumesLeft"] = max(0, left - 1)
-                user["subscription"] = sub
+            plan_ref = None
+            subscription = _arrange_plans(_load_plans(user.get("subscription")), now)
+            if subscription is not None and _plan_usable(subscription, now):
+                plan_ref = subscription["ref"]
+                subscription["resumesLeft"] = _as_int(subscription.get("resumesLeft"), 0) - 1
+                # Re-arrange so the next plan is shown once this one is used up.
+                user["subscription"] = _arrange_plans(_load_plans(subscription), now)
                 source = "subscription"
                 charged = 0
             else:
@@ -275,6 +347,8 @@ class AppStore:
                 "attempts": attempts,
                 "metadata": _as_dict(metadata),
             }
+            if plan_ref:
+                operations[operation_id]["plan_ref"] = plan_ref
             # Bound the per-user operation history: drop the oldest finished
             # records first.  In-flight records are never pruned because they
             # still need to be refundable.
@@ -355,7 +429,7 @@ class AppStore:
                 return user
             if operation.get("status") != "processing":
                 return user
-            user = _refund_locked(user, operation)
+            user = _refund_locked(user, operation, now)
             operations = _as_dict(user.get("operations"))
             operation = dict(operations.get(operation_id) or operation)
             operation["status"] = "reversed"
@@ -367,6 +441,89 @@ class AppStore:
             return user
 
         self.db.transaction(_user_path(uid), mutate)
+
+    # ------------------------------------------------------------------
+    # AI allowances
+    #
+    # Only the analysis is charged.  The steps after it are included in that
+    # charge, so each one must name the paid analysis it belongs to, work on
+    # the same documents, and stay within the limits below.
+    # ------------------------------------------------------------------
+    def use_follow_up(
+        self, uid: str, operation_id: Optional[str], step: str, fingerprint: str
+    ) -> None:
+        """Count one follow-up AI step, or raise if it is not allowed.
+
+        An attempt counts even if the model call then fails: failed calls cost
+        money too, and the limits leave plenty of room for retries.
+        """
+        if not operation_id or not _OPERATION_ID_RE.match(operation_id):
+            raise AnalysisRequired("Run an analysis first.")
+        per_analysis = config.AI_STEP_LIMITS[step]
+
+        def mutate(current: Any) -> Any:
+            user = _as_dict(current)
+            operations = _as_dict(user.get("operations"))
+            operation = _as_dict(operations.get(operation_id))
+            if operation.get("kind") != "analysis" or operation.get("status") != "completed":
+                raise AnalysisRequired("Run an analysis first.")
+            # Analyses made before fingerprints were stored have none to compare.
+            paid_for = _as_dict(operation.get("metadata")).get("input")
+            if paid_for and paid_for != fingerprint:
+                raise AnalysisRequired("These documents do not match the analysis.")
+
+            steps = _as_dict(operation.get("steps"))
+            used = _as_int(steps.get(step), 0)
+            if used >= per_analysis:
+                raise UsageLimitReached(
+                    "You have reached the limit for this step on this analysis. "
+                    "Start a new analysis to continue."
+                )
+            self._count_daily(user, "follow_up", config.AI_DAILY_STEPS_PER_USER)
+            steps[step] = used + 1
+            operation["steps"] = steps
+            operations[operation_id] = operation
+            user["operations"] = operations
+            return user
+
+        self.db.transaction(_user_path(uid), mutate)
+
+    def use_latex_repair(self, uid: str) -> None:
+        """Count one AI repair of a PDF that failed to compile."""
+
+        def mutate(current: Any) -> Any:
+            user = _as_dict(current)
+            self._count_daily(user, "latex_repair", config.AI_DAILY_REPAIRS_PER_USER)
+            return user
+
+        self.db.transaction(_user_path(uid), mutate)
+
+    def use_public_roast(self) -> None:
+        """Count one roast against the site-wide daily total."""
+        today = self._today()
+
+        def mutate(current: Any) -> Any:
+            usage = _as_dict(current)
+            count = _as_int(usage.get("count"), 0) if usage.get("day") == today else 0
+            if count >= config.ROAST_DAILY_TOTAL:
+                raise UsageLimitReached(
+                    "Resume Roast has reached its limit for today. Please come back tomorrow."
+                )
+            return {"day": today, "count": count + 1}
+
+        self.db.transaction("aiUsage/roast", mutate)
+
+    def _count_daily(self, user: dict[str, Any], bucket: str, limit: int) -> None:
+        """Add one to a per-user daily counter.  Caller holds the user transaction."""
+        today = self._today()
+        usage = _as_dict(user.get("aiUsage"))
+        if usage.get("day") != today:
+            usage = {"day": today}
+        used = _as_int(usage.get(bucket), 0)
+        if used >= limit:
+            raise UsageLimitReached("You have reached today's AI limit. Please try again tomorrow.")
+        usage[bucket] = used + 1
+        user["aiUsage"] = usage
 
     # ------------------------------------------------------------------
     # Payment orders / entitlements
@@ -423,11 +580,16 @@ class AppStore:
                 resume_limit = _as_int(product.get("resume_limit"), 0)
                 if not plan_id or duration_days <= 0 or resume_limit <= 0:
                     raise BillingError("Invalid subscription product.")
-                existing = _as_dict(user.get("subscription"))
-                if (
-                    existing.get("planId") == plan_id
-                    and _as_int(existing.get("expiresAt"), 0) > now
-                ):
+                plans = _load_plans(user.get("subscription"))
+                existing = next(
+                    (
+                        p for p in plans
+                        if p.get("planId") == plan_id and _as_int(p.get("expiresAt"), 0) > now
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    # Same plan again: extend it.
                     base = _as_int(existing.get("expiresAt"), now)
                     existing["expiresAt"] = base + duration_days * 86_400_000
                     existing["resumesLeft"] = (
@@ -436,15 +598,17 @@ class AppStore:
                     existing["resumeLimit"] = (
                         _as_int(existing.get("resumeLimit"), 0) + resume_limit
                     )
-                    user["subscription"] = existing
                 else:
-                    user["subscription"] = {
+                    # A different plan is added next to the ones already held.
+                    plans.append({
+                        "ref": order_id,
                         "planId": plan_id,
                         "purchasedAt": now,
                         "expiresAt": now + duration_days * 86_400_000,
                         "resumesLeft": resume_limit,
                         "resumeLimit": resume_limit,
-                    }
+                    })
+                user["subscription"] = _arrange_plans(plans, now)
                 outcome["granted"] = True
             else:  # pragma: no cover - catalog is validated
                 raise BillingError("Unknown product kind.")

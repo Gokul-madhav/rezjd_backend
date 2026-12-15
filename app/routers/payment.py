@@ -1,10 +1,11 @@
 """Razorpay payment endpoints (authenticated, server-priced)."""
 import asyncio
+import json
 import logging
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app import config
@@ -12,6 +13,7 @@ from app.auth import AuthUser, get_current_user
 from app.deps import get_store_dep
 from app.rate_limit import user_rate_limit
 from app.services import payments
+from app.services.fulfilment import fulfil_order
 from app.services.payment_catalog import resolve_product
 from app.services.store import AppStore, OrderNotFound
 
@@ -55,12 +57,6 @@ class VerifyPaymentResponse(BaseModel):
     subscription: Optional[dict] = None
 
 
-
-def _int_or_none(value):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 @router.post(
     "/create-order",
@@ -123,6 +119,7 @@ async def create_order(
             {
                 "order_id": order_id,
                 "uid": user.uid,
+                "email": user.email,
                 "product_id": product.id,
                 "product": product.as_dict(),
                 "amount": product.amount,
@@ -230,31 +227,15 @@ async def verify_payment(
         raise HTTPException(status_code=400, detail="Payment verification failed.")
 
     try:
-        granted = store.apply_purchase(user.uid, payload.razorpay_order_id, product)
+        granted = await asyncio.to_thread(
+            fulfil_order, store, order, payload.razorpay_payment_id, user.email
+        )
     except Exception:
         logger.exception("Could not grant entitlement for %s", payload.razorpay_order_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Payment succeeded but activation is delayed. Please contact support.",
         )
-
-    if product.get("founding") and user.email:
-        try:
-            store.mark_waitlist_paid(
-                user.email.strip().lower(),
-                str(product.get("id", "")).removeprefix("founding_"),
-                user.uid,
-                payload.razorpay_order_id,
-                _int_or_none(product.get("amount")),
-            )
-        except Exception:
-            logger.warning("Could not mark waitlist entry paid", exc_info=True)
-
-    try:
-        store.mark_order_paid(payload.razorpay_order_id, payload.razorpay_payment_id)
-    except Exception:
-        # The purchase record is the idempotency key; a retry will not double-grant.
-        logger.exception("Could not mark order paid: %s", payload.razorpay_order_id)
 
     return VerifyPaymentResponse(
         verified=True,
@@ -263,3 +244,63 @@ async def verify_payment(
         credits=granted.get("credits"),
         subscription=granted.get("subscription") if isinstance(granted.get("subscription"), dict) else None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Razorpay webhook
+#
+# Razorpay calls this itself, so a purchase is delivered even when the buyer
+# closes the page, loses connection, or a UPI payment completes late.  Any
+# non-2xx reply makes Razorpay send the event again later.
+# ---------------------------------------------------------------------------
+_PAID_EVENTS = {"payment.captured", "order.paid"}
+
+
+@router.post("/webhook", include_in_schema=False)
+async def razorpay_webhook(request: Request, store: AppStore = Depends(get_store_dep)) -> dict:
+    body = await request.body()
+    try:
+        payments.verify_webhook_signature(body, request.headers.get("X-Razorpay-Signature", ""))
+    except payments.PaymentUnavailable as exc:
+        logger.error("Razorpay webhook received but RAZORPAY_WEBHOOK_SECRET is not set")
+        raise HTTPException(status_code=503, detail="Webhook is not configured.") from exc
+    except payments.SignatureMismatch as exc:
+        logger.warning("Rejected Razorpay webhook with a bad signature")
+        raise HTTPException(status_code=400, detail="Invalid signature.") from exc
+
+    try:
+        event = json.loads(body)
+        name = event["event"]
+        if name not in _PAID_EVENTS:
+            return {"status": "ignored"}
+        payment = event["payload"]["payment"]["entity"]
+        order_id, payment_id = str(payment["order_id"] or ""), str(payment["id"])
+        amount, currency = int(payment["amount"]), str(payment["currency"])
+        captured = payment["status"] == "captured"
+    except (ValueError, KeyError, TypeError) as exc:
+        logger.error("Unreadable Razorpay webhook (%s)", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Unreadable event.") from exc
+    if not captured or not order_id:
+        return {"status": "ignored"}
+
+    try:
+        order = await asyncio.to_thread(store.get_order, order_id)
+    except OrderNotFound:
+        # A payment made outside this application on the same Razorpay account.
+        logger.warning("Razorpay webhook for unknown order %s", order_id)
+        return {"status": "ignored"}
+
+    if order.get("status") == "paid":
+        return {"status": "ok"}
+    # More than the price is fine: fees can be added on top for the buyer.
+    if amount < int(order["amount"]) or currency != str(order.get("currency", "INR")):
+        logger.error("Razorpay webhook amount mismatch for %s (%s %s)", order_id, amount, currency)
+        return {"status": "ignored"}
+
+    try:
+        await asyncio.to_thread(fulfil_order, store, order, payment_id)
+    except Exception as exc:
+        logger.exception("Could not deliver order %s from webhook", order_id)
+        raise HTTPException(status_code=503, detail="Try again later.") from exc
+    logger.info("Order %s delivered from webhook", order_id)
+    return {"status": "ok"}

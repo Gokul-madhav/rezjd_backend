@@ -127,6 +127,18 @@ def verify_signature(order_id: str, payment_id: str, signature: str) -> None:
         raise SignatureMismatch("Payment signature verification failed.")
 
 
+def verify_webhook_signature(body: bytes, signature: str) -> None:
+    """Validate ``HMAC-SHA256(raw body, webhook secret)`` in constant time."""
+    if not config.RAZORPAY_WEBHOOK_SECRET:
+        raise PaymentUnavailable("The Razorpay webhook secret is not configured.")
+    expected = hmac.new(
+        config.RAZORPAY_WEBHOOK_SECRET.encode("utf-8"), body, hashlib.sha256
+    ).hexdigest()
+    received = (signature or "").strip().lower().encode("utf-8", "replace")
+    if not hmac.compare_digest(expected.encode("ascii"), received):
+        raise SignatureMismatch("Webhook signature verification failed.")
+
+
 def public_key_id() -> str:
     if not config.RAZORPAY_KEY_ID:
         raise PaymentUnavailable("Razorpay is not configured.")

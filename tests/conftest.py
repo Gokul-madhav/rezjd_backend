@@ -16,6 +16,7 @@ os.environ["RATE_LIMIT_ENABLED"] = "false"
 os.environ["OPENAI_API_KEY"] = ""
 os.environ["RAZORPAY_KEY_ID"] = "rzp_test_key"
 os.environ["RAZORPAY_KEY_SECRET"] = "test_secret"
+os.environ["RAZORPAY_WEBHOOK_SECRET"] = "test_webhook_secret"
 os.environ["FIREBASE_DATABASE_URL"] = ""
 os.environ["ADMIN_UIDS"] = ""
 os.environ["ADMIN_EMAILS"] = ""
@@ -86,6 +87,20 @@ def db():
 def seed_user(uid: str, credits: int = 0, **extra) -> None:
     node = {"credits": credits, **extra}
     get_database().set(f"users/{uid}", node)
+
+
+def seed_analysis(uid: str, operation_id: str, resume_text: str, jd_text: str) -> str:
+    """Record a paid, completed analysis so its follow-up steps are allowed."""
+    from app.services.store import AppStore, input_fingerprint
+
+    user = get_database().get(f"users/{uid}") or {}
+    get_database().update(f"users/{uid}", {"credits": user.get("credits", 0) + 1})
+    store = AppStore()
+    store.begin_operation(
+        uid, operation_id, metadata={"input": input_fingerprint(resume_text, jd_text)}
+    )
+    store.complete_operation(uid, operation_id, {})
+    return operation_id
 
 
 @pytest.fixture()
