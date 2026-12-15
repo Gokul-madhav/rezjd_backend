@@ -17,7 +17,7 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 
 @router.get("/analytics")
-async def get_analytics(
+def get_analytics(
     admin: AuthUser = Depends(require_admin),
     store: AppStore = Depends(get_store_dep),
 ) -> dict[str, Any]:
@@ -86,7 +86,7 @@ def _entry_status(entry: dict[str, Any], payments_: list[dict[str, Any]]) -> str
 
 
 @router.get("/waitlist")
-async def get_waitlist(
+def get_waitlist(
     admin: AuthUser = Depends(require_admin),
     store: AppStore = Depends(get_store_dep),
     days: int = Query(30, ge=1, le=365),

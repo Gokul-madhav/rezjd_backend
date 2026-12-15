@@ -60,7 +60,7 @@ class WaitlistResponse(BaseModel):
 
 
 @router.post("", response_model=WaitlistResponse, dependencies=[Depends(_join_rate_limit)])
-async def join_waitlist(payload: WaitlistRequest, store: AppStore = Depends(get_store_dep)):
+def join_waitlist(payload: WaitlistRequest, store: AppStore = Depends(get_store_dep)):
     if is_disposable_email(payload.email):
         raise HTTPException(
             status_code=422,
@@ -150,7 +150,7 @@ class SpotsResponse(BaseModel):
 
 
 @router.get("/spots", response_model=SpotsResponse)
-async def founding_spots(store: AppStore = Depends(get_store_dep)):
+def founding_spots(store: AppStore = Depends(get_store_dep)):
     """Public: founding spots left (drives the "only N left" counter)."""
     try:
         spots = store.founding_spots()
@@ -173,10 +173,10 @@ async def founding_checkout(payload: CheckoutRequest, store: AppStore = Depends(
         raise HTTPException(status_code=403, detail="Founding plans are closed. See the current plans instead.")
     if is_disposable_email(payload.email):
         raise HTTPException(status_code=422, detail="Please use a permanent email address, not a temporary one.")
-    _require_spot(store, payload.email)
+    await asyncio.to_thread(_require_spot, store, payload.email)
 
     try:
-        store.touch_waitlist(payload.email, payload.name, product.id)
+        await asyncio.to_thread(store.touch_waitlist, payload.email, payload.name, product.id)
         order = await asyncio.to_thread(
             payments.create_order, product, f"wl_{product.id}", f"guest:{payload.email}"
         )
@@ -190,7 +190,7 @@ async def founding_checkout(payload: CheckoutRequest, store: AppStore = Depends(
 
     order_id = str(order["id"])
     try:
-        store.save_order({
+        await asyncio.to_thread(store.save_order, {
             "order_id": order_id,
             "uid": None,
             "guest_email": payload.email,
@@ -219,7 +219,7 @@ async def founding_checkout(payload: CheckoutRequest, store: AppStore = Depends(
 async def founding_verify(payload: GuestVerifyRequest, store: AppStore = Depends(get_store_dep)):
     fail = HTTPException(status_code=400, detail="Payment verification failed.")
     try:
-        order = store.get_order(payload.razorpay_order_id)
+        order = await asyncio.to_thread(store.get_order, payload.razorpay_order_id)
     except OrderNotFound as exc:
         raise HTTPException(status_code=404, detail="Payment order not found.") from exc
     except Exception as exc:
@@ -270,7 +270,7 @@ async def founding_verify(payload: GuestVerifyRequest, store: AppStore = Depends
 
 
 @router.post("/claim", response_model=ClaimResponse, dependencies=[Depends(_claim_rate_limit)])
-async def claim_founding(user: AuthUser = Depends(get_current_user), store: AppStore = Depends(get_store_dep)):
+def claim_founding(user: AuthUser = Depends(get_current_user), store: AppStore = Depends(get_store_dep)):
     """Attach email-only founding purchases to the signed-in account.
 
     Only a Firebase-verified email can claim, so nobody can take a purchase
@@ -302,7 +302,7 @@ class TrackRequest(BaseModel):
 
 
 @router.post("/track", dependencies=[Depends(_track_rate_limit)])
-async def track_waitlist(payload: TrackRequest, store: AppStore = Depends(get_store_dep)) -> dict:
+def track_waitlist(payload: TrackRequest, store: AppStore = Depends(get_store_dep)) -> dict:
     """Count a waitlist funnel step. Stores no personal data."""
     try:
         store.record_waitlist_event(payload.event, payload.visitor_id)

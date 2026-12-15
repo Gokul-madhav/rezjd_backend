@@ -68,12 +68,15 @@ async def get_suggestions(
 
     response.batch_id = batch_id
     if db is not None and response.suggestions:
-        try:
-            db_user = get_or_create_db_user(db, user)
-            response.suggestions = suggestion_service.persist_batch(
-                db, db_user, batch_id=batch_id, suggestions=response.suggestions,
-                resume_id=payload.resume_id, prompt=response._prompt,
+        def persist() -> list[Suggestion]:
+            return suggestion_service.persist_batch(
+                db, get_or_create_db_user(db, user), batch_id=batch_id,
+                suggestions=response.suggestions, resume_id=payload.resume_id,
+                prompt=response._prompt,
             )
+
+        try:
+            response.suggestions = await asyncio.to_thread(persist)
             response.persisted = True
         except Exception:
             # Storage is best-effort: the generated suggestions are still
@@ -119,9 +122,13 @@ async def regenerate_suggestion(
         raise HTTPException(status_code=404, detail="Regeneration is currently unavailable.")
     row = None
     if payload.suggestion_id is not None and db is not None:
-        db_user = get_or_create_db_user(db, user)
+        def load():
+            return suggestion_service.get_owned(
+                db, get_or_create_db_user(db, user), payload.suggestion_id
+            )
+
         try:
-            row = suggestion_service.get_owned(db, db_user, payload.suggestion_id)
+            row = await asyncio.to_thread(load)
         except suggestion_service.SuggestionNotFound as exc:
             raise HTTPException(status_code=404, detail="Suggestion not found.") from exc
 
@@ -155,7 +162,9 @@ async def regenerate_suggestion(
     updated = None
     if row is not None:
         try:
-            updated = suggestion_service.apply_regeneration(db, row, result)
+            updated = await asyncio.to_thread(
+                suggestion_service.apply_regeneration, db, row, result
+            )
         except Exception:
             db.rollback()
             logger.exception("Could not store regenerated suggestion")

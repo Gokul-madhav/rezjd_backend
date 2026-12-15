@@ -51,7 +51,8 @@ async def analyze(
     precheck_inputs(payload.resume_text, payload.jd_text)
 
     try:
-        operation = store.begin_operation(
+        operation = await asyncio.to_thread(
+            store.begin_operation,
             user.uid,
             payload.operation_id,
             kind="analysis",
@@ -94,10 +95,14 @@ async def analyze(
             ctx,
         )
     except HTTPException:
-        store.reverse_operation(user.uid, operation.operation_id, "validation_failed")
+        await asyncio.to_thread(
+            store.reverse_operation, user.uid, operation.operation_id, "validation_failed"
+        )
         raise
     except Exception:
-        store.reverse_operation(user.uid, operation.operation_id, "provider_error")
+        await asyncio.to_thread(
+            store.reverse_operation, user.uid, operation.operation_id, "provider_error"
+        )
         logger.exception("Analysis failed for operation %s", operation.operation_id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -105,8 +110,8 @@ async def analyze(
         )
 
     try:
-        store.complete_operation(
-            user.uid, operation.operation_id, result.model_dump()
+        await asyncio.to_thread(
+            store.complete_operation, user.uid, operation.operation_id, result.model_dump()
         )
     except Exception:
         # The result is valid even if we cannot persist the completion marker;

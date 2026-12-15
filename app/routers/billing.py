@@ -34,7 +34,7 @@ class FreeCreditResponse(BaseModel):
 
 
 @router.get("/state", response_model=BillingStateResponse)
-async def get_state(
+def get_state(
     user: AuthUser = Depends(get_current_user),
     store: AppStore = Depends(get_store_dep),
 ):
@@ -50,7 +50,7 @@ async def get_state(
         Depends(user_rate_limit("free_credit", config.RATE_LIMIT_PAYMENT_PER_MINUTE))
     ],
 )
-async def claim_free_credit(
+def claim_free_credit(
     user: AuthUser = Depends(get_current_user),
     store: AppStore = Depends(get_store_dep),
 ):

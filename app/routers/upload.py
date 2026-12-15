@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -35,7 +36,7 @@ async def _read_and_validate(file: UploadFile) -> tuple[str, bytes]:
             ),
         )
     try:
-        validate_upload_content(filename, data)
+        await asyncio.to_thread(validate_upload_content, filename, data)
     except UploadValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return filename, data
@@ -64,7 +65,7 @@ def _bounded(text: str) -> tuple[str, bool]:
 async def upload_resume(file: UploadFile = File(...)):
     """Upload a resume (PDF, DOCX, or TXT) and return extracted text."""
     filename, data = await _read_and_validate(file)
-    text = _extract(filename, data)
+    text = await asyncio.to_thread(_extract, filename, data)
     if not text:
         raise HTTPException(
             status_code=422, detail="Could not extract text from the file."
@@ -75,7 +76,7 @@ async def upload_resume(file: UploadFile = File(...)):
         "text": text,
         "truncated": truncated,
         "is_rezjd_generated": is_rezjd_generated(text),
-        "links": extract_links(data, filename),
+        "links": await asyncio.to_thread(extract_links, data, filename),
     }
 
 
@@ -83,7 +84,7 @@ async def upload_resume(file: UploadFile = File(...)):
 async def upload_jd(file: UploadFile = File(...)):
     """Upload a job description (PDF, DOCX, or TXT) and return extracted text."""
     filename, data = await _read_and_validate(file)
-    text = _extract(filename, data)
+    text = await asyncio.to_thread(_extract, filename, data)
     if not text:
         raise HTTPException(
             status_code=422, detail="Could not extract text from the file."

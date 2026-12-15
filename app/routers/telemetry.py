@@ -57,7 +57,7 @@ class OkResponse(BaseModel):
     response_model=OkResponse,
     dependencies=[Depends(_visit_rate_limit)],
 )
-async def track_visit(
+def track_visit(
     payload: VisitRequest,
     request: Request,
     store: AppStore = Depends(get_store_dep),
@@ -79,7 +79,7 @@ async def track_visit(
     response_model=OkResponse,
     dependencies=[Depends(_event_rate_limit)],
 )
-async def track_event(
+def track_event(
     payload: EventRequest,
     user: AuthUser = Depends(get_current_user),
     store: AppStore = Depends(get_store_dep),
@@ -99,7 +99,7 @@ async def track_event(
     response_model=OkResponse,
     dependencies=[Depends(_event_rate_limit)],
 )
-async def track_login(
+def track_login(
     payload: LoginRequest,
     user: AuthUser = Depends(get_current_user),
     store: AppStore = Depends(get_store_dep),
@@ -117,7 +117,7 @@ async def track_login(
     response_model=OkResponse,
     dependencies=[Depends(_event_rate_limit)],
 )
-async def track_resume(
+def track_resume(
     user: AuthUser = Depends(get_current_user),
     store: AppStore = Depends(get_store_dep),
 ):

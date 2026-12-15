@@ -43,6 +43,67 @@ def get_templates():
     return list_templates()
 
 
+def _save_generation(
+    db: Optional[Session], user: AuthUser, payload: GenerateResumeRequest, latex: str, scores: dict
+) -> tuple[dict, Optional[str]]:
+    """Record a generation in the Resume Library. Returns (saved ids, warning)."""
+    persisted: dict = {}
+    warning: Optional[str] = None
+    if db is None:
+        warning = (
+            "Career Workspace storage is not configured, so this resume was not "
+            "added to your Resume Library. Your generated resume is unaffected."
+        )
+    else:
+        try:
+            db_user = get_or_create_db_user(db, user)
+            persisted = persist_generated_resume(
+                db,
+                db_user,
+                resume_id=payload.resume_id,
+                title=payload.resume_title,
+                target_role=payload.target_role,
+                target_company=payload.target_company,
+                source_resume_filename=payload.source_resume_filename,
+                job_description=payload.jd_text,
+                template_id=payload.template_id,
+                latex_source=latex,
+                ats_score=scores["updated_ats_score"],
+                job_match_score=scores["updated_match_score"],
+                target_pages=payload.target_pages,
+            )
+            if payload.operation_id:
+                try:
+                    link_to_version(
+                        db, db_user, payload.operation_id,
+                        persisted.get("resume_id"), persisted.get("resume_version_id"),
+                    )
+                except Exception:
+                    db.rollback()
+                    logger.debug("Could not link suggestions to the new version", exc_info=True)
+        except ResumeNotFoundError:
+            db.rollback()
+            warning = (
+                "The selected Resume Library record was not found, so this "
+                "generation was not saved. Your generated resume is unaffected."
+            )
+        except VersionConflictError:
+            db.rollback()
+            logger.warning("Resume version allocation conflicted repeatedly")
+            warning = (
+                "This generation could not be assigned a version number and was "
+                "not saved to the Resume Library. Your generated resume is unaffected."
+            )
+        except Exception:
+            db.rollback()
+            logger.exception("Could not persist generated resume metadata")
+            warning = (
+                "Resume generated successfully, but it could not be saved to your "
+                "Resume Library. Your LaTeX and PDF are unaffected; do not regenerate."
+            )
+    return persisted, warning
+
+
 @router.post(
     "/generate",
     response_model=GenerateResumeResponse,
@@ -106,60 +167,9 @@ async def generate_resume(
             detail="Resume generation is temporarily unavailable.",
         )
 
-    persisted: dict = {}
-    warning: Optional[str] = None
-    if db is None:
-        warning = (
-            "Career Workspace storage is not configured, so this resume was not "
-            "added to your Resume Library. Your generated resume is unaffected."
-        )
-    else:
-        try:
-            db_user = get_or_create_db_user(db, user)
-            persisted = persist_generated_resume(
-                db,
-                db_user,
-                resume_id=payload.resume_id,
-                title=payload.resume_title,
-                target_role=payload.target_role,
-                target_company=payload.target_company,
-                source_resume_filename=payload.source_resume_filename,
-                job_description=payload.jd_text,
-                template_id=payload.template_id,
-                latex_source=latex,
-                ats_score=scores["updated_ats_score"],
-                job_match_score=scores["updated_match_score"],
-                target_pages=payload.target_pages,
-            )
-            if payload.operation_id:
-                try:
-                    link_to_version(
-                        db, db_user, payload.operation_id,
-                        persisted.get("resume_id"), persisted.get("resume_version_id"),
-                    )
-                except Exception:
-                    db.rollback()
-                    logger.debug("Could not link suggestions to the new version", exc_info=True)
-        except ResumeNotFoundError:
-            db.rollback()
-            warning = (
-                "The selected Resume Library record was not found, so this "
-                "generation was not saved. Your generated resume is unaffected."
-            )
-        except VersionConflictError:
-            db.rollback()
-            logger.warning("Resume version allocation conflicted repeatedly")
-            warning = (
-                "This generation could not be assigned a version number and was "
-                "not saved to the Resume Library. Your generated resume is unaffected."
-            )
-        except Exception:
-            db.rollback()
-            logger.exception("Could not persist generated resume metadata")
-            warning = (
-                "Resume generated successfully, but it could not be saved to your "
-                "Resume Library. Your LaTeX and PDF are unaffected; do not regenerate."
-            )
+    persisted, warning = await asyncio.to_thread(
+        _save_generation, db, user, payload, latex, scores
+    )
 
     try:
         integrity = resume_integrity_warnings(latex, payload.resume_text, approved)

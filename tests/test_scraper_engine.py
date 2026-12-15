@@ -107,3 +107,16 @@ def test_forgotten_queued_run_is_not_started_hours_later(db_session):
     db_session.commit()
     assert claim_queued_run(db_session) is None
     assert _runs(db_session)[0].status == "failed"
+
+
+def test_engine_deletes_expired_ai_answers(sql_engine, db_session):
+    from app.db.ai_models import AICacheEntry
+
+    for key, hours in (("old", -1), ("fresh", 1)):
+        db_session.add(AICacheEntry(
+            cache_key=key, scope_uid="u", task_type="analysis", payload="{}",
+            expires_at=utcnow() + timedelta(hours=hours),
+        ))
+    db_session.commit()
+    scheduler._purge_ai_cache()
+    assert list(db_session.scalars(select(AICacheEntry.cache_key))) == ["fresh"]

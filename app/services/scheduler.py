@@ -33,6 +33,7 @@ from datetime import timedelta, timezone
 from sqlalchemy import or_, update
 
 from app import config
+from app.ai.engine import purge_expired_cache
 from app.db.job_models import SCHEDULER_SETTING_ID, JobSource, SchedulerSetting
 from app.db.session import session_scope
 from app.services.jobs.ingestion_service import (
@@ -275,6 +276,17 @@ def _sweep_old_jobs() -> None:
         logger.exception("Old-job sweep failed")
 
 
+def _purge_ai_cache() -> None:
+    """Delete expired AI answers; they are built from people's resumes."""
+    try:
+        with session_scope() as db:
+            removed = purge_expired_cache(db)
+        if removed:
+            logger.info("Removed %d expired AI cache entries", removed)
+    except Exception:  # noqa: BLE001 - never crash the scheduler loop
+        logger.exception("AI cache cleanup failed")
+
+
 def start() -> None:
     """Start the engine's background jobs (no-op if already running)."""
     global _scheduler
@@ -289,6 +301,7 @@ def start() -> None:
         (_process_queue, {"seconds": QUEUE_POLL_SECONDS}),
         (_heartbeat, {"seconds": 60}),
         (_sweep_old_jobs, {"minutes": config.JOB_MAX_AGE_SWEEP_MINUTES}),
+        (_purge_ai_cache, {"hours": 1}),
     ):
         _scheduler.add_job(job, "interval", max_instances=1, coalesce=True, **trigger)
     _scheduler.start()

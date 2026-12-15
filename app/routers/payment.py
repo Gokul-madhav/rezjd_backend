@@ -85,7 +85,7 @@ async def create_order(
 
     if product.founding and not config.FOUNDING_SALES_OPEN:
         # After launch, founding prices are renewals for existing members only.
-        since = store.founding_since(user.uid)
+        since = await asyncio.to_thread(store.founding_since, user.uid)
         window_ms = config.FOUNDING_RENEWAL_DAYS * 86_400_000
         if not since or time.time() * 1000 - since > window_ms:
             raise HTTPException(
@@ -93,9 +93,9 @@ async def create_order(
                 detail="Founding plans are closed. See the current plans instead.",
             )
 
-    if product.founding and not store.founding_since(user.uid):
+    if product.founding and not await asyncio.to_thread(store.founding_since, user.uid):
         from app.routers.waitlist import _require_spot  # local import avoids a cycle
-        _require_spot(store, (user.email or "").strip().lower() or None)
+        await asyncio.to_thread(_require_spot, store, (user.email or "").strip().lower() or None)
 
     try:
         order = await asyncio.to_thread(
@@ -115,7 +115,8 @@ async def create_order(
 
     order_id = str(order["id"])
     try:
-        store.save_order(
+        await asyncio.to_thread(
+            store.save_order,
             {
                 "order_id": order_id,
                 "uid": user.uid,
@@ -127,7 +128,7 @@ async def create_order(
                 "status": "created",
                 "created_at": order.get("created_at"),
                 "receipt": order.get("receipt") or payload.receipt,
-            }
+            },
         )
     except Exception:
         logger.exception("Could not persist payment order %s", order_id)
@@ -157,7 +158,7 @@ async def verify_payment(
 ):
     """Verify the signature and gateway order, then grant the entitlement once."""
     try:
-        order = store.get_order(payload.razorpay_order_id)
+        order = await asyncio.to_thread(store.get_order, payload.razorpay_order_id)
     except OrderNotFound as exc:
         raise HTTPException(status_code=404, detail="Payment order not found.") from exc
     except Exception:
