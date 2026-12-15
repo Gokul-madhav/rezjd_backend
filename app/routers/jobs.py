@@ -38,9 +38,9 @@ from app.schemas.jobs import (
     SavedJobOut,
     SaveJobRequest,
 )
-from app.services.career import profile_completion, get_profile
+from app.services.career import profile_completion
 from app.services.jobs.matching_service import label_for
-from app.services.jobs.recommendation_service import match_jobs, recommend
+from app.services.jobs.recommendation_service import load_job_state, match_jobs, recommend
 from app.services.jobs.normalization import text_to_html
 from app.services.jobs.search_service import SORT_OPTIONS, JobFilters, search_jobs
 
@@ -78,14 +78,6 @@ def _list_item(job: Job, *, saved: set, matches: dict, reasons: Optional[dict] =
     item.is_saved = job.id in saved
     item.match = _match_summary(matches.get(job.id), (reasons or {}).get(job.id))
     return item
-
-
-def _saved_ids(db: Session, user: User, job_ids: list[UUID]) -> set:
-    if not job_ids:
-        return set()
-    return set(db.scalars(
-        select(SavedJob.job_id).where(SavedJob.user_id == user.id, SavedJob.job_id.in_(job_ids))
-    ))
 
 
 def _csv(values: Optional[list[str]], allowed: tuple[str, ...], name: str) -> list[str]:
@@ -165,8 +157,8 @@ def list_jobs(
         match_jobs(db, user, list(recent))
 
     jobs, total = search_jobs(db, filters, user_id=user.id, sort=sort, limit=limit, offset=offset)
-    matches = match_jobs(db, user, jobs) if with_match else {}
-    saved_set = _saved_ids(db, user, [j.id for j in jobs])
+    existing, saved_set = load_job_state(db, user, [j.id for j in jobs])
+    matches = match_jobs(db, user, jobs, existing=existing) if with_match else {}
     return JobListResponse(
         items=[_list_item(j, saved=saved_set, matches=matches) for j in jobs],
         pagination=Pagination(total=total, limit=limit, offset=offset, has_more=offset + len(jobs) < total),
@@ -181,12 +173,13 @@ def recommended_jobs(
     user: User = Depends(get_current_db_user),
     db: Session = Depends(get_db),
 ):
-    ranked, total, profile = recommend(db, user, limit=limit, offset=offset, min_score=min_score)
+    found = recommend(db, user, limit=limit, offset=offset, min_score=min_score)
+    ranked, total, profile = found.items, found.total, found.profile
     jobs = [r[0] for r in ranked]
-    saved_set = _saved_ids(db, user, [j.id for j in jobs])
+    saved_set = found.saved_ids
     matches = {r[0].id: r[1] for r in ranked}
     reasons = {r[0].id: r[3] for r in ranked}
-    completion = profile_completion(db, user, get_profile(db, user.id))
+    completion = profile_completion(db, user, found.career_profile)
     tips: list[str] = []
     if not profile.skills:
         tips.append("Add skills in your Career Workspace to improve skill matching.")

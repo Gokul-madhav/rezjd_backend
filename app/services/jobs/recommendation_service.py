@@ -9,15 +9,16 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
-from typing import Iterable, Optional
+from datetime import date, datetime, timezone
+from typing import Iterable, NamedTuple, Optional
 
-from sqlalchemy import func, or_, select, union
+from sqlalchemy import Boolean, Date, and_, cast, func, literal, null, or_, select, union, union_all
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm import Session, defer, joinedload
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app import config
+from app.db.base import json_type
 from app.db.job_models import Job, JobMatch, JobPreference, JobSkill, Notification, SavedJob
 from app.db.models import CareerProfile, Experience, Project, Skill, User, UserSkill
 from app.services.jobs.matching_service import (
@@ -40,18 +41,34 @@ _SUMMARY_WORD_LIMIT = 25
 
 
 def load_profile_input(db: Session, user: User) -> ProfileInput:
-    profile = db.scalar(select(CareerProfile).where(CareerProfile.user_id == user.id))
-    prefs = db.scalar(select(JobPreference).where(JobPreference.user_id == user.id))
-    skills = list(db.scalars(
-        select(Skill.name).join(UserSkill, UserSkill.skill_id == Skill.id).where(UserSkill.user_id == user.id)
-    ))
-    experiences = list(db.scalars(
-        select(Experience).where(Experience.user_id == user.id)
-        .order_by(Experience.is_current.desc(), Experience.start_date.desc().nulls_last())
-    ))
-    tech: list[str] = []
-    for project in db.scalars(select(Project).where(Project.user_id == user.id)):
-        tech.extend(t for t in (project.technologies or []) if isinstance(t, str))
+    return _load_profile(db, user)[0]
+
+
+def _load_profile(db: Session, user: User) -> tuple[ProfileInput, Optional[CareerProfile], Optional[JobPreference]]:
+    """Everything that matching needs to know about the user, in two round trips."""
+    profile, prefs = db.execute(
+        select(CareerProfile, JobPreference).select_from(User)
+        .outerjoin(CareerProfile, CareerProfile.user_id == User.id)
+        .outerjoin(JobPreference, JobPreference.user_id == User.id)
+        .where(User.id == user.id)
+    ).one()
+    no_flag, no_date, no_list = cast(null(), Boolean), cast(null(), Date), cast(null(), json_type())
+    rows = db.execute(union_all(
+        select(literal("skill").label("kind"), Skill.name.label("name"), no_flag.label("is_current"),
+               no_date.label("start_date"), no_list.label("technologies"))
+        .join(UserSkill, UserSkill.skill_id == Skill.id).where(UserSkill.user_id == user.id),
+        select(literal("experience"), Experience.job_title, Experience.is_current, Experience.start_date, no_list)
+        .where(Experience.user_id == user.id),
+        select(literal("project"), Project.name, no_flag, no_date, Project.technologies)
+        .where(Project.user_id == user.id),
+    )).all()
+    skills = [r.name for r in rows if r.kind == "skill"]
+    # Current jobs first, then the most recently started; unknown dates last.
+    experiences = sorted(
+        (r for r in rows if r.kind == "experience"),
+        key=lambda r: (bool(r.is_current), r.start_date or date.min), reverse=True,
+    )
+    tech = [t for r in rows if r.kind == "project" for t in (r.technologies or []) if isinstance(t, str)]
 
     target_roles = list(prefs.target_roles) if prefs and prefs.target_roles else []
     if not target_roles and profile and profile.target_roles:
@@ -71,13 +88,13 @@ def load_profile_input(db: Session, user: User) -> ProfileInput:
     current = profile.professional_title if profile and profile.professional_title else None
     if not current:
         cur = next((e for e in experiences if e.is_current), None)
-        current = cur.job_title if cur else None
+        current = cur.name if cur else None
 
-    return ProfileInput(
+    result = ProfileInput(
         skills=sorted(set(skills + required_pref_skills), key=str.casefold),
         target_roles=target_roles,
         current_title=current,
-        past_titles=[e.job_title for e in experiences if e.job_title and e.job_title != current][:5],
+        past_titles=[e.name for e in experiences if e.name and e.name != current][:5],
         years_of_experience=years,
         project_technologies=sorted(set(tech), key=str.casefold),
         preferred_locations=locations,
@@ -89,10 +106,7 @@ def load_profile_input(db: Session, user: User) -> ProfileInput:
         salary_period=prefs.salary_period if prefs else None,
         summary_keywords=summary_terms,
     )
-
-
-def get_preferences(db: Session, user: User) -> Optional[JobPreference]:
-    return db.scalar(select(JobPreference).where(JobPreference.user_id == user.id))
+    return result, profile, prefs
 
 
 def _persist(db: Session, user: User, job: Job, result: MatchResult, version: str,
@@ -115,24 +129,32 @@ def _persist(db: Session, user: User, job: Job, result: MatchResult, version: st
     return row
 
 
+def load_job_state(db: Session, user: User, job_ids: list[uuid.UUID]) -> tuple[dict[uuid.UUID, JobMatch], set]:
+    """The user's stored scores and saved jobs among ``job_ids``, in one round trip."""
+    if not job_ids:
+        return {}, set()
+    rows = db.execute(
+        select(Job.id, JobMatch, SavedJob.id).select_from(Job)
+        .outerjoin(JobMatch, and_(
+            JobMatch.job_id == Job.id, JobMatch.user_id == user.id, JobMatch.algorithm_version == ALGORITHM_VERSION,
+        ))
+        .outerjoin(SavedJob, and_(SavedJob.job_id == Job.id, SavedJob.user_id == user.id))
+        .where(Job.id.in_(job_ids))
+    ).all()
+    return {job_id: m for job_id, m, _ in rows if m is not None}, {job_id for job_id, _, saved in rows if saved}
+
+
 def match_jobs(
     db: Session, user: User, jobs: Iterable[Job], profile: Optional[ProfileInput] = None,
-    *, persist: bool = True,
+    *, persist: bool = True, existing: Optional[dict[uuid.UUID, JobMatch]] = None,
 ) -> dict[uuid.UUID, JobMatch]:
     """Return fresh match rows for ``jobs`` (bounded by the caller)."""
     jobs = list(jobs)
     if not jobs:
         return {}
     profile = profile or load_profile_input(db, user)
-    existing = {
-        m.job_id: m for m in db.scalars(
-            select(JobMatch).where(
-                JobMatch.user_id == user.id,
-                JobMatch.algorithm_version == ALGORITHM_VERSION,
-                JobMatch.job_id.in_([j.id for j in jobs]),
-            )
-        )
-    }
+    if existing is None:
+        existing, _ = load_job_state(db, user, [j.id for j in jobs])
     out: dict[uuid.UUID, JobMatch] = {}
     dirty = False
     for job in jobs:
@@ -233,17 +255,24 @@ def _candidate_jobs(db: Session, user: User, profile: ProfileInput, prefs: Optio
     ids = union(*[p.subquery().select() for p in pools]) if len(pools) > 1 else pools[0]
     return list(db.scalars(
         select(Job)
-        .options(defer(Job.description), defer(Job.description_text), selectinload(Job.source))
+        .options(defer(Job.description), defer(Job.description_text), joinedload(Job.source))
         .where(Job.id.in_(select(ids.subquery().c.id)))
     ))
 
 
+class Recommendations(NamedTuple):
+    items: list[tuple[Job, JobMatch, float, str]]
+    total: int
+    profile: ProfileInput
+    career_profile: Optional[CareerProfile]
+    saved_ids: set[uuid.UUID]  # among the jobs that were fully scored
+
+
 def recommend(
     db: Session, user: User, *, limit: int = 20, offset: int = 0, min_score: int = 0,
-) -> tuple[list[tuple[Job, JobMatch, float, str]], int, ProfileInput]:
-    """Rank recent active jobs for the user. Returns (items, total_ranked, profile)."""
-    profile = load_profile_input(db, user)
-    prefs = get_preferences(db, user)
+) -> Recommendations:
+    """Rank recent active jobs for the user."""
+    profile, career_profile, prefs = _load_profile(db, user)
     excluded = {normalize_key(c, company=True) for c in (prefs.excluded_companies if prefs else []) if c}
 
     candidates = [
@@ -263,9 +292,9 @@ def recommend(
     full_n = min(len(candidates), offset + limit + _FULL_SCORE_BUFFER)
     top = candidates[:full_n]
     _load_description_prefixes(db, top)
-    matches = match_jobs(db, user, top, profile)
+    existing, saved_ids = load_job_state(db, user, [j.id for j in top])
+    matches = match_jobs(db, user, top, profile, existing=existing)
     rest_total = sum(1 for j in candidates[full_n:] if quick[j.id] >= min_score)
-    saved_ids = set(db.scalars(select(SavedJob.job_id).where(SavedJob.user_id == user.id)))
 
     ranked: list[tuple[Job, JobMatch, float, str]] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -283,7 +312,9 @@ def recommend(
             rank -= 0.05  # already saved: keep, but favour new discoveries
         ranked.append((job, match, round(rank, 4), _reason(match, fresh)))
     ranked.sort(key=lambda r: (-r[2], -r[1].match_score, str(r[0].id)))
-    return ranked[offset:offset + limit], len(ranked) + rest_total, profile
+    return Recommendations(
+        ranked[offset:offset + limit], len(ranked) + rest_total, profile, career_profile, saved_ids,
+    )
 
 
 def _reason(match: JobMatch, fresh: float) -> str:

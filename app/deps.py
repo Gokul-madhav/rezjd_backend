@@ -64,6 +64,7 @@ def get_or_create_db_user(db: Session, auth_user: AuthUser) -> User:
     used as the identity key.
     """
     user = db.scalar(select(User).where(User.firebase_uid == auth_user.uid))
+    created = user is None
     if user is None:
         candidate = User(
             firebase_uid=auth_user.uid,
@@ -85,14 +86,19 @@ def get_or_create_db_user(db: Session, auth_user: AuthUser) -> User:
             if user is None:
                 raise DatabaseUnavailable("Could not create the user record.")
 
-    changed = False
+    updated = False
     if auth_user.email and user.email != auth_user.email:
         user.email = auth_user.email
-        changed = True
+        updated = True
     name = _display_name(auth_user)
     if name and user.display_name != name:
         user.display_name = name
-        changed = True
+        updated = True
+
+    # Nearly every request ends here. A commit would cost three more round
+    # trips to the database: the commit, then opening the next transaction.
+    if not (created or updated):
+        return user
 
     try:
         db.commit()
@@ -101,7 +107,7 @@ def get_or_create_db_user(db: Session, auth_user: AuthUser) -> User:
         logger.exception("Failed to persist the application user record")
         raise DatabaseUnavailable("Could not persist the user record.") from None
 
-    if changed:
+    if updated:
         db.refresh(user)
     return user
 

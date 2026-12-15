@@ -14,12 +14,14 @@ Design notes
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.engine.url import URL as SAURL
+from sqlalchemy.exc import InvalidatePoolError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -148,7 +150,7 @@ def _build_engine(raw_url: str) -> Engine:
         # statements scoped to a client session.
         connect_args["prepare_threshold"] = None
 
-    return create_engine(
+    engine = create_engine(
         url,
         echo=config.DATABASE_ECHO,
         # Failed statements are logged without the values (names, resumes).
@@ -157,9 +159,37 @@ def _build_engine(raw_url: str) -> Engine:
         max_overflow=config.DATABASE_MAX_OVERFLOW,
         pool_timeout=config.DATABASE_POOL_TIMEOUT_SECONDS,
         pool_recycle=config.DATABASE_POOL_RECYCLE_SECONDS,
-        pool_pre_ping=True,
         connect_args=connect_args,
     )
+    _ping_idle_connections(engine)
+    return engine
+
+
+# A connection used this recently is trusted without asking the server first.
+_PING_AFTER_IDLE_SECONDS = 30
+
+
+def _ping_idle_connections(engine: Engine) -> None:
+    """``pool_pre_ping``, but only for connections that have been idle.
+
+    The normal pre-ping costs one round trip on every request, which is most
+    noticeable when the server and the database are far apart.
+    """
+
+    @event.listens_for(engine, "connect")
+    @event.listens_for(engine, "checkin")
+    def _used(dbapi_connection, record):
+        record.info["last_used"] = time.monotonic()
+
+    @event.listens_for(engine, "checkout")
+    def _check(dbapi_connection, record, proxy):
+        if time.monotonic() - record.info.get("last_used", 0.0) < _PING_AFTER_IDLE_SECONDS:
+            return
+        try:
+            engine.dialect.do_ping(dbapi_connection)
+        except engine.dialect.dbapi.Error as exc:
+            # The pool replaces this connection, and all others opened before now.
+            raise InvalidatePoolError() from exc
 
 
 def configure_test_engine(engine: Engine) -> None:

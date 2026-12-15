@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import Select, exists, func, literal, literal_column, or_, select
-from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm import Session, defer, joinedload
 
 from app.db.job_models import Job, JobMatch, JobSkill, SavedJob
 from app.db.models import Skill
@@ -60,7 +60,7 @@ def build_query(db: Session, filters: JobFilters, user_id) -> tuple[Select, Opti
     """Return (statement, relevance_expression_or_None)."""
     dialect = db.get_bind().dialect.name
     # Full HTML is only needed on the detail page.
-    stmt = select(Job).options(defer(Job.description), selectinload(Job.source))
+    stmt = select(Job).options(defer(Job.description), joinedload(Job.source))
     relevance = None
     stmt = stmt.where(Job.is_hidden.is_(False))
     if not filters.include_inactive:
@@ -138,7 +138,7 @@ def search_jobs(
     if sort not in SORT_OPTIONS:
         raise ValueError("Unsupported sort option.")
     stmt, relevance = build_query(db, filters, user_id)
-    total = db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
+    count = select(func.count()).select_from(stmt.order_by(None).subquery())
 
     recency = func.coalesce(Job.posted_at, Job.first_seen_at)
     if sort == "match" and user_id is not None:
@@ -157,4 +157,9 @@ def search_jobs(
         stmt = stmt.order_by(relevance.desc(), recency.desc(), Job.id)
     else:
         stmt = stmt.order_by(recency.desc().nulls_last(), Job.id)
-    return list(db.scalars(stmt.limit(limit).offset(offset))), int(total)
+    # The total comes back with the page, in one round trip.
+    rows = db.execute(stmt.add_columns(count.scalar_subquery()).limit(limit).offset(offset)).all()
+    if rows:
+        return [row[0] for row in rows], int(rows[0][1])
+    # A page past the end has no row to carry the total.
+    return [], int(db.scalar(count) or 0) if offset else 0

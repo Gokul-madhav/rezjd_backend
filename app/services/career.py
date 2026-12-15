@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+_COUNTED = {
+    "education": Education, "experience": Experience, "skills": UserSkill,
+    "projects": Project, "resumes": Resume,
+}
+
 
 class ResumeNotFoundError(RuntimeError):
     """Raised when a requested resume is not owned by the authenticated user."""
@@ -86,29 +91,21 @@ def get_or_create_profile(db: Session, user_id: UUID) -> CareerProfile:
     return profile
 
 
+def completion_counts(user_id: UUID) -> list:
+    """Count columns to add to a query, so they need no round trip of their own."""
+    return [
+        select(func.count()).select_from(model).where(model.user_id == user_id).scalar_subquery().label(name)
+        for name, model in _COUNTED.items()
+    ]
+
+
 def profile_completion(db: Session, user: User, profile: Optional[CareerProfile]) -> dict:
-    counts = {
-        "education": db.scalar(
-            select(func.count()).select_from(Education).where(Education.user_id == user.id)
-        )
-        or 0,
-        "experience": db.scalar(
-            select(func.count()).select_from(Experience).where(Experience.user_id == user.id)
-        )
-        or 0,
-        "skills": db.scalar(
-            select(func.count()).select_from(UserSkill).where(UserSkill.user_id == user.id)
-        )
-        or 0,
-        "projects": db.scalar(
-            select(func.count()).select_from(Project).where(Project.user_id == user.id)
-        )
-        or 0,
-        "resumes": db.scalar(
-            select(func.count()).select_from(Resume).where(Resume.user_id == user.id)
-        )
-        or 0,
-    }
+    return build_completion(profile, db.execute(select(*completion_counts(user.id))).one())
+
+
+def build_completion(profile: Optional[CareerProfile], row) -> dict:
+    """Completion from a row that holds the ``completion_counts`` columns."""
+    counts = {name: int(getattr(row, name) or 0) for name in _COUNTED}
 
     checks: list[tuple[str, bool]] = [
         ("full_name", bool(profile and profile.full_name)),
