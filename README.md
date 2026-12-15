@@ -83,6 +83,14 @@ Engine order: preferred (`LATEX_ENGINE`) → other local engines → `bin/tecton
 .venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
+Job scraping runs in a separate process, on this or any other machine:
+
+```powershell
+.venv\Scripts\python.exe -m app.scraper_engine
+```
+
+It uses only the database (and R2). Run one per database; see `deploy/README.md`.
+
 - API: `http://127.0.0.1:8000`
 - Health: `GET /healthz` → `{"status":"ok","env":"development","store":"firebase"}`
 - Database health: `GET /healthz/database` → `{"status":"ok","configured":true}` (or `not_configured` / 503)
@@ -99,7 +107,7 @@ with `503` rather than silently weakening security.
 
 The suite runs against an in-memory persistence adapter, mocked OpenAI/Razorpay/Firebase, and an
 isolated SQLite database for the Phase 1 models and migration. It never contacts external services.
-Expect `139 passed`.
+All tests should pass (3 are skipped).
 
 Phase 1 coverage includes auth, idempotent first-login users, CRUD validation, cross-user isolation,
 duplicate handling, resume persistence/versioning, database outage behaviour and sanitized errors.

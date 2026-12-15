@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from sqlalchemy import select, update
@@ -27,9 +28,11 @@ logger = logging.getLogger(__name__)
 
 PAUSE_REQUESTED = "PAUSE_REQUESTED"
 STOP_REQUESTED = "STOP_REQUESTED"
+#: Asked for in the admin panel; the scraper engine has not picked it up yet.
+QUEUED = "QUEUED"
 #: failure_class of a run that finished because an admin stopped it.
 STOPPED_BY_ADMIN = "STOPPED_BY_ADMIN"
-CONTROL_FLAGS = frozenset({PAUSE_REQUESTED, STOP_REQUESTED})
+CONTROL_FLAGS = frozenset({PAUSE_REQUESTED, STOP_REQUESTED, QUEUED})
 
 _POLL_SECONDS = 2.0
 
@@ -43,14 +46,32 @@ class RunNotRunning(ValueError):
 
 
 def control_state(run: JobIngestionRun) -> Optional[str]:
-    """"paused" / "stopping" for a running run with a pending request, else None."""
+    """"queued" / "paused" / "stopping" for an unfinished run, else None."""
     if run.status != "running":
         return None
-    return {PAUSE_REQUESTED: "paused", STOP_REQUESTED: "stopping"}.get(run.failure_class or "")
+    return {QUEUED: "queued", PAUSE_REQUESTED: "paused", STOP_REQUESTED: "stopping"}.get(run.failure_class or "")
+
+
+def _cancel_queued(db: Session, run_id: uuid.UUID) -> bool:
+    """Finish a run no engine has claimed yet. False if it is not queued."""
+    changed = db.execute(
+        update(JobIngestionRun)
+        .where(JobIngestionRun.id == run_id, JobIngestionRun.status == "running",
+               JobIngestionRun.failure_class == QUEUED)
+        .values(status="failed", failure_class=STOPPED_BY_ADMIN,
+                completed_at=datetime.now(timezone.utc), notes="Cancelled before it started.")
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    db.commit()
+    return bool(changed)
 
 
 def request_control(db: Session, run_id: uuid.UUID, action: str) -> JobIngestionRun:
     """Apply an admin action ("pause", "resume" or "stop") to a running run."""
+    if action == "stop" and _cancel_queued(db, run_id):
+        run = db.get(JobIngestionRun, run_id)
+        db.refresh(run)
+        return run
     flag = {"pause": PAUSE_REQUESTED, "resume": None, "stop": STOP_REQUESTED}[action]
     query = update(JobIngestionRun).where(
         JobIngestionRun.id == run_id, JobIngestionRun.status == "running"
@@ -58,7 +79,8 @@ def request_control(db: Session, run_id: uuid.UUID, action: str) -> JobIngestion
     if action != "stop":
         # Once a stop was requested it can't be turned back into a pause/resume.
         query = query.where(
-            (JobIngestionRun.failure_class.is_(None)) | (JobIngestionRun.failure_class != STOP_REQUESTED)
+            (JobIngestionRun.failure_class.is_(None))
+            | (JobIngestionRun.failure_class.not_in((STOP_REQUESTED, QUEUED)))
         )
     changed = db.execute(
         query.values(failure_class=flag).execution_options(synchronize_session=False)
@@ -72,6 +94,8 @@ def request_control(db: Session, run_id: uuid.UUID, action: str) -> JobIngestion
     if not changed:
         if run.status != "running":
             raise RunNotRunning("This run has already finished.")
+        if run.failure_class == QUEUED:
+            raise RunNotRunning("This run has not started yet. Stop it to cancel it.")
         raise RunNotRunning("This run is already stopping.")
     return run
 

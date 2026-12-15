@@ -98,9 +98,9 @@ NEXT_DATA_RE = re.compile(
     r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.DOTALL
 )
 JOB_LINK_RE = re.compile(r'href="(/job/[^"#?]+)"')
-# Only fingerprints Cloudflare currently lets through (chrome120/chrome124 and
+# Only fingerprints Cloudflare currently lets through (chrome120/124/131 and
 # the newest chrome142/edge profiles get a 403 "Just a moment..." challenge).
-IMPERSONATIONS = ["chrome", "chrome136", "safari17_0", "chrome131"]
+IMPERSONATIONS = ["chrome", "chrome136", "safari17_0"]
 
 # HiringCafe's fixed recency buckets: (searchState value, window in days).
 _RECENCY_BUCKETS: list[tuple[int, int]] = [
@@ -137,6 +137,10 @@ class _CloudflareChallenge(RuntimeError):
     pass
 
 
+class _RetriesExhausted(ConnectorFetchError):
+    """Every attempt was refused (403/429/503) or failed to connect."""
+
+
 class HiringCafeConnector(JobSourceConnector):
     provider = "hiringcafe"
     source_type = "aggregator"
@@ -158,6 +162,9 @@ class HiringCafeConnector(JobSourceConnector):
     # process never has two HiringCafe requests in flight at the same
     # instant - the single biggest avoidable cause of tripping its limiter.
     _request_lock = threading.Lock()
+    # Index of the fingerprint that last got a 200. Starting from it means a
+    # 403 on one profile is paid for once, not again on every request.
+    _working_profile = 0
 
     @property
     def default_stale_days(self) -> int:  # type: ignore[override]
@@ -371,7 +378,8 @@ class HiringCafeConnector(JobSourceConnector):
                 # 1x and 2x the configured base delay.
                 base_delay = app_config.HIRINGCAFE_REQUEST_DELAY_SECONDS
                 time.sleep(base_delay * random.uniform(1.0, 2.0))
-            session = self._new_session(attempt - 1)
+            profile = HiringCafeConnector._working_profile + attempt - 1
+            session = self._new_session(profile)
             try:
                 # Only one HiringCafe request in flight at a time, process-
                 # wide - two sources (or a scheduled tick overlapping a
@@ -382,10 +390,13 @@ class HiringCafeConnector(JobSourceConnector):
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 continue
+            finally:
+                session.close()  # otherwise every request leaks a curl handle
             status = int(response.status_code)
             text = response.text or ""
             if status == 200:
                 self._reset_429_streak()
+                HiringCafeConnector._working_profile = profile % len(IMPERSONATIONS)
                 if json_response:
                     try:
                         payload = response.json()
@@ -418,7 +429,7 @@ class HiringCafeConnector(JobSourceConnector):
                 continue
             if status not in (403, 503) and "just a moment" not in head and "cf-chl" not in head:
                 raise ConnectorFetchError(f"RezJd aggregator request failed: {last_error}")
-        raise ConnectorFetchError(f"RezJd aggregator request failed after {attempts} attempts ({last_error}).")
+        raise _RetriesExhausted(f"RezJd aggregator request failed after {attempts} attempts ({last_error}).")
 
     @staticmethod
     def _next_data(html: str) -> dict[str, Any]:
@@ -459,6 +470,8 @@ class HiringCafeConnector(JobSourceConnector):
         url = f"{BASE_URL}/api/job-description?id={quote(str(object_id), safe='')}"
         try:
             payload = self._get(url, json_response=True)
+        except _RetriesExhausted:
+            raise  # refused, not just missing: the caller counts these
         except ConnectorFetchError:
             return None
         job = payload.get("job") if isinstance(payload, dict) else None
@@ -538,6 +551,12 @@ class HiringCafeConnector(JobSourceConnector):
         page_range = itertools.count() if max_pages == 0 else range(max_pages)
         fetch_details = config.get("fetch_details", True)
         known_detailed = config.get("_known_detailed") or {}
+        # Guardrail: without this, once Cloudflare starts refusing requests a
+        # run would grind through every remaining job, retrying each one.
+        # Jobs whose description was refused wait here: they are saved without
+        # one if requests start working again, and dropped if the run gives up
+        # (so such a run is not mistaken for one that made progress).
+        refused: list[dict[str, Any]] = []
         # Admin pause/stop hook (see run_control.py): blocks while paused,
         # raises RunStopped on stop. A no-op outside an ingestion run.
         checkpoint: Callable[[], None] = config.get("_checkpoint") or (lambda: None)
@@ -603,7 +622,17 @@ class HiringCafeConnector(JobSourceConnector):
                             # this page before giving up the rest.
                             _flush()
                             raise
-                        detail = self._fetch_description(hit)
+                        try:
+                            detail = self._fetch_description(hit)
+                        except _RetriesExhausted:
+                            refused.append(hit)
+                            if len(refused) >= app_config.JOB_SOURCE_FAILURE_LIMIT:
+                                _flush()  # keep what was already scraped
+                                raise
+                            continue
+                        results.extend(refused)
+                        pending.extend(refused)
+                        refused.clear()
                         if detail:
                             for key, value in detail.items():
                                 if isinstance(value, dict) and isinstance(hit.get(key), dict):
@@ -627,6 +656,11 @@ class HiringCafeConnector(JobSourceConnector):
             is_last = bool(page_props.get("ssrIsLastPage"))
             if boundary_reached or is_last:
                 break
+
+        if refused:  # too few to give up on: save them without a description
+            results.extend(refused)
+            if on_batch is not None:
+                on_batch(list(refused))
 
         notes = [f"Search URL: {base_url}"]
         if len(page_urls) > 1:

@@ -23,8 +23,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import config
-from app.db.job_models import SCHEDULER_SETTING_ID, Job, JobIngestionRun, JobSkill, JobSource, SavedJob, SchedulerSetting
-from app.db.models import Skill
+from app.db.job_models import (
+    SCHEDULER_SETTING_ID,
+    Job,
+    JobIngestionRun,
+    JobSkill,
+    JobSource,
+    Notification,
+    SavedJob,
+    SchedulerSetting,
+)
+from app.db.models import Skill, User
 from app.services import storage
 from app.services.career import get_or_create_skill, normalize_skill_name
 from app.services.jobs.base_connector import (
@@ -36,13 +45,15 @@ from app.services.jobs.base_connector import (
 from app.services.jobs.deduplication import DuplicateResolver
 from app.services.jobs.failure_classifier import (
     STATUS_ACTIVE,
+    FAILURE_LIMIT,
+    HUMAN_LABELS,
     STATUS_BLOCKED,
     FailureClass,
     breaker_decision,
     classify_exception,
     in_cooldown,
 )
-from app.services.jobs.run_control import STOPPED_BY_ADMIN, RunCheckpoint, RunStopped
+from app.services.jobs.run_control import QUEUED, STOPPED_BY_ADMIN, RunCheckpoint, RunStopped
 from app.services.jobs.source_registry import get_connector
 
 logger = logging.getLogger(__name__)
@@ -79,20 +90,23 @@ class IngestionInProgress(RuntimeError):
 
 
 def mark_orphaned_runs_failed(db: Session) -> int:
-    """Fail any run still marked "running" from before this process started.
+    """Fail any run a previous scraper engine left marked "running".
 
-    A fresh process means no thread can possibly still be working on an old
-    "running" row - it was orphaned by a crash or restart mid-run. Left
-    alone it both misleads the admin UI (looks stuck forever) and silently
-    blocks new runs for up to _RUN_STALE_AFTER via start_run()'s guard.
-    Call this once at startup, before the scheduler starts.
+    Only one engine works on a database at a time, so when an engine takes
+    over the lease nobody can still be working on those rows. Left alone they
+    mislead the admin UI (look stuck forever) and block new runs for up to
+    _RUN_STALE_AFTER via start_run()'s guard. Queued runs are kept: they are
+    waiting for an engine, not orphaned by one.
     """
     result = db.execute(
         update(JobIngestionRun)
-        .where(JobIngestionRun.status == "running")
+        .where(
+            JobIngestionRun.status == "running",
+            or_(JobIngestionRun.failure_class.is_(None), JobIngestionRun.failure_class != QUEUED),
+        )
         .values(
             status="failed", completed_at=utcnow(), error_count=1,
-            error_summary="Interrupted by a server restart before this run could finish.",
+            error_summary="Interrupted by a scraper restart before this run could finish.",
         )
         .execution_options(synchronize_session=False)
     )
@@ -110,8 +124,11 @@ def stale_days_for(source: JobSource) -> int:
         return config.JOB_STALE_DAYS_DEFAULT
 
 
-def start_run(db: Session, source: JobSource, trigger: str) -> JobIngestionRun:
-    """Create a ``running`` run, refusing if one is already active for the source."""
+def start_run(db: Session, source: JobSource, trigger: str, *, queued: bool = False) -> JobIngestionRun:
+    """Create a ``running`` run, refusing if one is already active for the source.
+
+    ``queued`` leaves it for the scraper engine to pick up (see claim_queued_run).
+    """
     cutoff = utcnow() - _RUN_STALE_AFTER
     active = db.scalar(
         select(JobIngestionRun).where(
@@ -123,10 +140,53 @@ def start_run(db: Session, source: JobSource, trigger: str) -> JobIngestionRun:
     if active is not None:
         raise IngestionInProgress("An ingestion run is already in progress for this source.")
     run = JobIngestionRun(source_id=source.id, status="running", trigger=trigger, started_at=utcnow())
+    if queued:
+        run.failure_class = QUEUED
+        run.notes = "Waiting for the scraper engine to pick this up."
     db.add(run)
     db.commit()
     db.refresh(run)
     return run
+
+
+def has_queued_run(db: Session) -> bool:
+    return db.scalar(
+        select(JobIngestionRun.id)
+        .where(JobIngestionRun.status == "running", JobIngestionRun.failure_class == QUEUED).limit(1)
+    ) is not None
+
+
+def claim_queued_run(db: Session) -> Optional[JobIngestionRun]:
+    """Take the oldest queued run, or None. Safe if two engines race for it."""
+    # Nobody expects a click from hours ago to start scraping now.
+    db.execute(
+        update(JobIngestionRun)
+        .where(JobIngestionRun.status == "running", JobIngestionRun.failure_class == QUEUED,
+               JobIngestionRun.started_at < utcnow() - _RUN_STALE_AFTER)
+        .values(status="failed", failure_class=FailureClass.UNKNOWN_ERROR.value, completed_at=utcnow(),
+                error_count=1, error_summary="No scraper engine was running to pick this up.")
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    while True:
+        run_id = db.scalar(
+            select(JobIngestionRun.id)
+            .where(JobIngestionRun.status == "running", JobIngestionRun.failure_class == QUEUED)
+            .order_by(JobIngestionRun.started_at).limit(1)
+        )
+        if run_id is None:
+            return None
+        claimed = db.execute(
+            update(JobIngestionRun)
+            .where(JobIngestionRun.id == run_id, JobIngestionRun.failure_class == QUEUED)
+            .values(failure_class=None, notes=None, started_at=utcnow())
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        db.commit()
+        if claimed:
+            run = db.get(JobIngestionRun, run_id)
+            db.refresh(run)
+            return run
 
 
 def _ensure_skills(db: Session, names: set[str], cache: dict[str, uuid.UUID]) -> None:
@@ -592,7 +652,8 @@ def _finish(
     if failure_class is None:
         failure_class = FailureClass.UNKNOWN_ERROR if status == "failed" else FailureClass.SUCCESS
     run.failure_class = failure_class.value
-    _apply_breaker(source, failure_class, now, retry_after)
+    was_blocked = source.source_status == STATUS_BLOCKED
+    _apply_breaker(source, failure_class, now, retry_after, made_progress=status == "partial")
     run.notes = ("\n".join(dict.fromkeys(notes or [])))[:4000] or None
     run.status = status
     run.completed_at = utcnow()
@@ -611,17 +672,47 @@ def _finish(
         source.last_successful_at = now
         source.last_error_summary = summary[:2000] if summary else None
     db.commit()
+    if source.source_status == STATUS_BLOCKED and not was_blocked:
+        _notify_source_stopped(db, source)
     db.refresh(run)
     return run
 
 
-#: Providers whose own connector manages pacing/cooldowns. Their runs are
-#: still classified and counted, but the breaker never parks them.
+def _notify_source_stopped(db: Session, source: JobSource) -> None:
+    """Tell the configured admins, in the app, that a source stopped. Never raises."""
+    logger.error(
+        "Job source %s (%s) stopped after %s failure(s) in a row: %s",
+        source.name, source.id, source.consecutive_failures, source.last_failure_class,
+    )
+    try:
+        admins = db.scalars(select(User).where(or_(
+            User.firebase_uid.in_(config.ADMIN_UIDS),
+            func.lower(User.email).in_(config.ADMIN_EMAILS),
+        )))
+        reason = HUMAN_LABELS[FailureClass(source.last_failure_class)]
+        for admin in admins:
+            db.add(Notification(
+                user_id=admin.id, type="scraper_stopped",
+                title=f"Scraper stopped: {source.name}"[:200],
+                message=(
+                    f"Failed {source.consecutive_failures} time(s) in a row. Reason: {reason}. "
+                    "It will not run on schedule until you check it and reset it in "
+                    "Admin > Source health."
+                ),
+            ))
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not notify admins that source %s stopped", source.id)
+
+
+#: Providers whose own connector manages pacing/cooldowns. A single 403 or
+#: 429 does not park them, but FAILURE_LIMIT failed runs in a row still do.
 BREAKER_EXEMPT_PROVIDERS = frozenset({"hiringcafe"})
 
 
 def _apply_breaker(source: JobSource, failure_class: FailureClass, now: datetime,
-                   retry_after: Optional[float]) -> None:
+                   retry_after: Optional[float], *, made_progress: bool = False) -> None:
     """Update a source's health after a run (the per-source circuit breaker).
 
     Success closes the breaker. A failure records its class, counts it and
@@ -638,6 +729,11 @@ def _apply_breaker(source: JobSource, failure_class: FailureClass, now: datetime
     source.last_failure_at = now
     source.last_failure_class = failure_class.value
     if source.provider in BREAKER_EXEMPT_PROVIDERS:
+        if made_progress:
+            # Cut short, but it saved jobs first: that breaks the streak.
+            source.consecutive_failures = 0
+        elif source.consecutive_failures >= FAILURE_LIMIT:
+            source.source_status = STATUS_BLOCKED
         return
     decision = breaker_decision(failure_class, source.consecutive_failures, retry_after)
     source.source_status = decision.status

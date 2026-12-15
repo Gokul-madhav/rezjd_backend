@@ -1,0 +1,68 @@
+# Production stack for one EC2 instance: Caddy (HTTPS) -> API.
+# Run it with deploy/deploy.sh; see deploy/README.md.
+name: rezjd
+
+services:
+  api:
+    build:
+      context: ..
+    image: rezjd-backend:latest
+    restart: unless-stopped
+    init: true
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    environment:
+      # These win over the values in .env.
+      APP_ENV: production
+      DEBUG: "false"
+      REZJD_STORE: firebase
+      # Only Caddy can reach this container (no published port), so its
+      # X-Forwarded-For is trusted. Without this every visitor would share
+      # one IP address and one rate limit.
+      FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      # Mounted as a file so python-dotenv parses it exactly as it does locally.
+      - type: bind
+        source: ../.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../secrets
+        target: /app/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    expose:
+      - "8000"
+    stop_grace_period: 40s
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_DOMAIN: "${API_DOMAIN:?set API_DOMAIN in deploy/.env}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging: *logging
+
+volumes:
+  # Holds the TLS certificates. Do not delete: Let's Encrypt limits reissues.
+  caddy_data:
+  caddy_config:

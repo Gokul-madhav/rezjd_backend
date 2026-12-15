@@ -7,7 +7,9 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.db.job_models import Job, JobSource
+from app import config
+from app.db.job_models import Job, JobSource, Notification
+from app.db.models import User
 from app.services import scheduler
 from app.services.jobs import failure_classifier as fc
 from app.services.jobs.ats_connectors import AshbyConnector, SmartRecruitersConnector
@@ -16,6 +18,7 @@ from app.services.jobs.failure_classifier import FailureClass
 from app.services.jobs.greenhouse_connector import GreenhouseConnector
 from app.services.jobs.http_client import NOT_MODIFIED, ConnectorHTTPError, get_json
 from app.services.jobs.ingestion_service import (
+    _apply_breaker,
     create_source,
     due_sources,
     reset_source_health,
@@ -71,10 +74,11 @@ def test_breaker_policy():
         decision = fc.breaker_decision(permanent, 1)
         assert decision.status == "blocked" and decision.needs_manual_intervention
     first = fc.breaker_decision(FailureClass.NETWORK_ERROR, 1)
-    third = fc.breaker_decision(FailureClass.NETWORK_ERROR, 3)
-    assert first.status == "temporarily_unavailable" and third.cooldown > first.cooldown
+    second = fc.breaker_decision(FailureClass.NETWORK_ERROR, 2)
+    assert first.status == second.status == "temporarily_unavailable" and second.cooldown > first.cooldown
+    assert fc.breaker_decision(FailureClass.RATE_LIMITED, fc.FAILURE_LIMIT).status == "blocked"
     assert fc.breaker_decision(FailureClass.NETWORK_ERROR, 50).cooldown <= timedelta(hours=12)  # bounded
-    assert fc.breaker_decision(FailureClass.NETWORK_ERROR, fc.TRANSIENT_FAILURE_LIMIT).status == "blocked"
+    assert fc.breaker_decision(FailureClass.NETWORK_ERROR, fc.FAILURE_LIMIT).status == "blocked"
     limited = fc.breaker_decision(FailureClass.RATE_LIMITED, 1, retry_after=7200)
     assert limited.status == "temporarily_unavailable" and limited.cooldown == timedelta(hours=2)
     assert fc.breaker_decision(FailureClass.CONFIGURATION_ERROR, 1).needs_manual_intervention
@@ -244,7 +248,7 @@ def test_not_modified_run_keeps_jobs_fresh_without_refetching(db_session):
     assert job.status == "active" and _aware(job.last_seen_at) == later  # not drifting to expiry
 
 
-def test_hiringcafe_is_exempt_from_the_breaker(db_session, monkeypatch):
+def test_hiringcafe_stops_and_notifies_admins_after_three_failures_in_a_row(db_session, monkeypatch):
     from app.services.jobs.hiringcafe_connector import HiringCafeConnector
 
     source = create_source(db_session, name="HC", provider="hiringcafe", configuration={"days": 7})
@@ -256,8 +260,36 @@ def test_hiringcafe_is_exempt_from_the_breaker(db_session, monkeypatch):
     run = run_ingestion(db_session, source, now=NOW)
     db_session.refresh(source)
     assert run.status == "failed" and run.failure_class == "ACCESS_DENIED"
+    # One 403 does not stop it ...
     assert source.source_status == "active" and source.cooldown_until is None
     assert source_is_runnable(source, NOW)[0]
+
+    admin = User(firebase_uid="admin-uid", email="Boss@Example.com")
+    db_session.add_all([admin, User(firebase_uid="someone", email="user@example.com")])
+    db_session.commit()
+    monkeypatch.setattr(config, "ADMIN_UIDS", frozenset())
+    monkeypatch.setattr(config, "ADMIN_EMAILS", frozenset({"boss@example.com"}))
+
+    run_ingestion(db_session, source, now=NOW)
+    assert source.source_status == "active" and not db_session.scalars(select(Notification)).all()
+    # ... the third in a row does, and only the admin is told, once.
+    run_ingestion(db_session, source, now=NOW)
+    run_ingestion(db_session, source, now=NOW)  # e.g. a manual retry that fails again
+    db_session.refresh(source)
+    assert source.source_status == "blocked"
+    notes = db_session.scalars(select(Notification)).all()
+    assert [(n.user_id, n.type) for n in notes] == [(admin.id, "scraper_stopped")]
+    assert "3 time(s)" in notes[0].message
+    assert due_sources(db_session, default_interval_minutes=60, now=NOW + timedelta(days=9)) == []
+
+    reset_source_health(db_session, source)
+    assert source.source_status == "active" and source.consecutive_failures == 0
+
+
+def test_hiringcafe_run_that_saved_jobs_breaks_the_failure_streak():
+    source = JobSource(provider="hiringcafe", source_status="active", consecutive_failures=2)
+    _apply_breaker(source, FailureClass.ACCESS_DENIED, NOW, None, made_progress=True)
+    assert (source.source_status, source.consecutive_failures) == ("active", 0)
 
 
 # ---------------------------------------------------------------------------

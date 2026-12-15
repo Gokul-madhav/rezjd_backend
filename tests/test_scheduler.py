@@ -204,25 +204,6 @@ def test_tick_respects_per_source_interval_override(db_session, sql_engine, monk
     assert _aware(source.next_run_at) == NOW + timedelta(minutes=15)  # its own override, not the global 360
 
 
-def test_run_all_enabled_sources_ingests_every_enabled_source(db_session, monkeypatch):
-    import app.services.jobs.greenhouse_connector as gh_module
-
-    _gh_source(db_session, name="Acme")
-    disabled = _gh_source(db_session, name="Disabled Co", is_enabled=False)
-
-    jobs = [gh_job(1), gh_job(2, title="Data Engineer")]
-    monkeypatch.setattr(
-        gh_module.GreenhouseConnector, "fetch_jobs", lambda self, cfg, client=None: jobs
-    )
-
-    summary = scheduler.run_all_enabled_sources(db_session, trigger="schedule")
-
-    assert summary["sources_run"] == 1  # only the enabled source
-    assert summary["sources_failed"] == 0
-    assert summary["created"] == 2
-    assert disabled.is_enabled is False
-
-
 def test_tick_is_noop_when_disabled(db_session, sql_engine):
     settings = scheduler.get_or_create_settings(db_session)
     assert settings.enabled is False

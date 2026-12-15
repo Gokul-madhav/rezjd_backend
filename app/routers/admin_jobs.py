@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, defer
 
 from app import config
 from app.auth import AuthUser, require_admin
-from app.db.job_models import SCHEDULER_SETTING_ID, Job, JobIngestionRun, SchedulerSetting, JobSource
+from app.db.job_models import Job, JobIngestionRun, SchedulerSetting, JobSource
 from app.db.session import session_scope
 from app.services.jobs import run_control
 from app.deps import get_db
@@ -53,8 +53,8 @@ from app.services.jobs.ingestion_service import (
     create_source,
     delete_job,
     delete_source,
+    enabled_sources,
     reset_source_health,
-    run_ingestion,
     set_jobs_hidden_for_source,
     source_is_runnable,
     stale_days_for,
@@ -315,19 +315,18 @@ def remove_source(source_id: UUID, _: AuthUser = Depends(require_admin), db: Ses
     delete_source(db, source)
 
 
-def _background_ingest(source_id: UUID, run_id: UUID) -> None:
-    try:
-        with session_scope() as db:
-            source = db.get(JobSource, source_id)
-            run = db.get(JobIngestionRun, run_id)
-            if source is not None and run is not None:
-                run_ingestion(db, source, trigger="admin", run=run)
-                # A manual "scrape now" still advances the per-source schedule,
-                # so the next automatic tick doesn't immediately re-run it.
-                settings = scheduler_service.get_or_create_settings(db)
-                advance_schedule(db, source, settings.interval_minutes)
-    except Exception:
-        logger.exception("Background ingestion failed for source %s", source_id)
+def _require_engine(db: Session) -> None:
+    """Scrapes run in the separate scraper engine; refuse if none is up."""
+    if not config.JOB_INGESTION_ENABLED:
+        raise HTTPException(
+            status_code=409,
+            detail="API-triggered ingestion is disabled (JOB_INGESTION_ENABLED=false). Use the CLI.",
+        )
+    if not scheduler_service.engine_online(scheduler_service.get_or_create_settings(db)):
+        raise HTTPException(
+            status_code=409,
+            detail="The scraper engine is not running. Start it (python -m app.scraper_engine), then try again.",
+        )
 
 
 @router.post("/job-sources/{source_id}/ingest", response_model=IngestionRunOut,
@@ -335,12 +334,7 @@ def _background_ingest(source_id: UUID, run_id: UUID) -> None:
 def trigger_ingestion(
     source_id: UUID, _: AuthUser = Depends(require_admin), db: Session = Depends(get_db)
 ):
-    """Start a bounded ingestion run in a background thread (one per source)."""
-    if not config.JOB_INGESTION_ENABLED:
-        raise HTTPException(
-            status_code=409,
-            detail="API-triggered ingestion is disabled (JOB_INGESTION_ENABLED=false). Use the CLI.",
-        )
+    """Queue a run for the scraper engine (one at a time per source)."""
     source = db.get(JobSource, source_id)
     if source is None:
         raise HTTPException(status_code=404, detail="Job source not found.")
@@ -350,11 +344,11 @@ def trigger_ingestion(
     if not runnable:
         # A site that refused or rate-limited us is not re-requested on demand.
         raise HTTPException(status_code=409, detail=reason + " Reset its health to retry sooner.")
+    _require_engine(db)
     try:
-        run = start_run(db, source, "admin")
+        run = start_run(db, source, "admin", queued=True)
     except IngestionInProgress as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    threading.Thread(target=_background_ingest, args=(source.id, run.id), daemon=True).start()
     return _run_out(run, source.name)
 
 
@@ -481,24 +475,6 @@ def update_scheduler(
     return settings
 
 
-def _background_run_all() -> None:
-    try:
-        with session_scope() as db:
-            settings = db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
-            summary = scheduler_service.run_all_enabled_sources(db, trigger="admin")
-            if settings is not None:
-                now = utcnow()
-                settings.last_run_at = now
-                settings.last_run_status = "failed" if summary["sources_failed"] else "succeeded"
-                settings.last_run_summary = (
-                    f"{summary['sources_run']} source(s) run, {summary['sources_failed']} failed, "
-                    f"{summary['created']} created, {summary['updated']} updated."
-                )[:2000]
-                db.commit()
-    except Exception:
-        logger.exception("Manual 'run all sources now' failed")
-
-
 # ---------------------------------------------------------------------------
 # Old-job cleanup: manual "delete now" plus the automatic on/off + age.
 # ---------------------------------------------------------------------------
@@ -560,14 +536,19 @@ def run_job_cleanup_now(payload: JobCleanupRun, _: AuthUser = Depends(require_ad
 
 @router.post("/scheduler/run-now", status_code=status.HTTP_202_ACCEPTED)
 def run_scheduler_now(_: AuthUser = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
-    """Ingest every enabled source immediately, in a background thread."""
-    if not config.JOB_INGESTION_ENABLED:
-        raise HTTPException(
-            status_code=409,
-            detail="API-triggered ingestion is disabled (JOB_INGESTION_ENABLED=false). Use the CLI.",
-        )
-    threading.Thread(target=_background_run_all, daemon=True).start()
-    return {"status": "started"}
+    """Queue every enabled source that may run now for the scraper engine."""
+    _require_engine(db)
+    queued = 0
+    for source in enabled_sources(db):
+        # Blocked / cooling down: never re-request a site that said no.
+        if source.source_status == "blocked" or not source_is_runnable(source)[0]:
+            continue
+        try:
+            start_run(db, source, "admin", queued=True)
+            queued += 1
+        except IngestionInProgress:
+            continue
+    return {"status": "started", "queued": queued}
 
 
 # ---------------------------------------------------------------------------

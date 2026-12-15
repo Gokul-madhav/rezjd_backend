@@ -1,14 +1,25 @@
-.venv
-__pycache__
-*.pyc
-.pytest_cache
-.env
-.env.example
-tests
-bin
-.venv-local
-.env.*
-!.env.example
-rezjd_backend.env
+# Secrets: never bake these into an image. They are mounted at run time.
+secrets
+**/.env
+**/.env.*
+*.env
 *service-account*.json
 *serviceAccount*.json
+
+# Not needed at run time
+.git
+.gitignore
+.gitattributes
+.venv*
+**/__pycache__
+**/*.pyc
+.pytest_cache
+tests
+test_*.py
+pytest.ini
+requirements-dev.txt
+deploy
+bin
+*.log
+*.pdf
+README.md

@@ -1,0 +1,36 @@
+# The scraper engine on its own: no ports, no domain, no API. Run it on the API
+# server or on any other machine with Docker. See "Scraper engine" in README.md.
+name: rezjd-scraper
+
+services:
+  scraper:
+    build:
+      context: ..
+    image: rezjd-backend:latest
+    command: ["python", "-m", "app.scraper_engine"]
+    restart: unless-stopped
+    init: true
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    # Keeps a heavy scrape from starving an API on the same machine.
+    cpus: "${SCRAPER_CPUS:-0.5}"
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+    volumes:
+      - type: bind
+        source: ../.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      disable: true  # the image's check is for the API's port
+    stop_grace_period: 20s
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

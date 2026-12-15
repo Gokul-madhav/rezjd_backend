@@ -19,6 +19,8 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Optional
 
+from app import config
+
 
 class FailureClass(str, Enum):
     SUCCESS = "SUCCESS"
@@ -141,8 +143,8 @@ _RATE_LIMIT_CAP = timedelta(hours=6)
 # How long a blocked source is left alone before an admin's manual retry is
 # even offered again. The scheduler never retries a blocked source on its own.
 _BLOCKED_COOLDOWN = timedelta(hours=24)
-#: Consecutive transient failures before the breaker opens fully.
-TRANSIENT_FAILURE_LIMIT = 5
+#: Consecutive failures of any kind before the source is stopped for an admin.
+FAILURE_LIMIT = config.JOB_SOURCE_FAILURE_LIMIT
 
 
 def breaker_decision(failure_class: FailureClass, consecutive_failures: int,
@@ -162,9 +164,10 @@ def breaker_decision(failure_class: FailureClass, consecutive_failures: int,
         wait = _RATE_LIMIT_MIN * (2 ** min(max(consecutive_failures - 1, 0), 4))
         if retry_after:
             wait = max(wait, timedelta(seconds=float(retry_after)))
-        return BreakerDecision(STATUS_COOLDOWN, min(wait, _RATE_LIMIT_CAP), False)
+        stop = consecutive_failures >= FAILURE_LIMIT
+        return BreakerDecision(STATUS_BLOCKED if stop else STATUS_COOLDOWN, min(wait, _RATE_LIMIT_CAP), stop)
     wait = min(_TRANSIENT_BASE * (2 ** min(max(consecutive_failures - 1, 0), 8)), _TRANSIENT_CAP)
-    if consecutive_failures >= TRANSIENT_FAILURE_LIMIT:
+    if consecutive_failures >= FAILURE_LIMIT:
         return BreakerDecision(STATUS_BLOCKED, wait, True)
     return BreakerDecision(STATUS_COOLDOWN, wait, False)
 

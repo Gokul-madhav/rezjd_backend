@@ -9,7 +9,7 @@ import pytest
 
 from app import config as app_config
 from app.services.jobs.base_connector import ConnectorConfigError, ConnectorFetchError
-from app.services.jobs.hiringcafe_connector import HiringCafeConnector
+from app.services.jobs.hiringcafe_connector import HiringCafeConnector, _RetriesExhausted
 
 CONN = HiringCafeConnector()
 
@@ -19,6 +19,7 @@ def _reset_rate_limit_state():
     # from whatever an earlier one left behind.
     HiringCafeConnector._consecutive_429s = 0
     HiringCafeConnector._cooldown_until = 0.0
+    HiringCafeConnector._working_profile = 0
 
 
 def _fake_page_html(hits: list[dict], *, is_last: bool = False, total_count: int = 100) -> str:
@@ -406,14 +407,68 @@ def _patch_get_internals(monkeypatch, statuses):
     monkeypatch.setattr("app.services.jobs.hiringcafe_connector.random.uniform", lambda a, b: 0.0)
     monkeypatch.setattr(HiringCafeConnector, "_wait_cooldown", lambda self: None)
     responses = iter(statuses)
+    log = {"profiles": [], "closed": 0}
 
     class _FakeSession:
+        def close(self):
+            log["closed"] += 1
+
         def get(self, url, timeout=None):
             status = next(responses)
             text = '<script id="__NEXT_DATA__" type="application/json">{}</script>' if status == 200 else ""
             return _FakeResponse(status, text)
 
-    monkeypatch.setattr(HiringCafeConnector, "_new_session", lambda self, attempt: _FakeSession())
+    def _new_session(self, attempt):
+        log["profiles"].append(attempt)
+        return _FakeSession()
+
+    monkeypatch.setattr(HiringCafeConnector, "_new_session", _new_session)
+    return log
+
+
+def test_get_remembers_the_profile_that_worked_and_closes_sessions(monkeypatch):
+    _reset_rate_limit_state()
+    log = _patch_get_internals(monkeypatch, [403, 200, 200])
+    CONN._get("https://hiringcafe.com/classic")
+    CONN._get("https://hiringcafe.com/classic")
+    assert log == {"profiles": [0, 1, 1], "closed": 3}  # no second 403
+    _reset_rate_limit_state()
+
+
+def _run_with_descriptions(monkeypatch, outcomes, **config):
+    """Scrape one page; each outcome is True (description ok) or False (refused)."""
+    hits = [_hit(f"r{i}") for i in range(1, len(outcomes) + 1)]
+    html = _fake_page_html(hits, is_last=True)
+    monkeypatch.setattr(HiringCafeConnector, "_get", lambda self, url, **kw: html)
+    remaining, asked, saved = iter(outcomes), [], []
+
+    def describe(self, hit):
+        asked.append(hit["requisition_id"])
+        if not next(remaining):
+            raise _RetriesExhausted("failed after 5 attempts (HTTP 403).")
+        return {"job_information": {"description": "ok"}}
+
+    monkeypatch.setattr(HiringCafeConnector, "_fetch_description", describe)
+    cfg = CONN.validate_config({"days": 0, "max_pages": 1, **config})
+    error = None
+    try:
+        CONN._fetch_jobs_with_notes(cfg, on_batch=lambda b: saved.extend(h["requisition_id"] for h in b))
+    except ConnectorFetchError as exc:
+        error = exc
+    return asked, saved, error
+
+
+@pytest.mark.parametrize("batch", [None, 1])
+def test_run_gives_up_after_three_refused_descriptions_in_a_row(monkeypatch, batch):
+    config = {"save_batch_size": batch} if batch else {}
+    asked, saved, error = _run_with_descriptions(monkeypatch, [True, False, False, False, True, True], **config)
+    assert asked == ["r1", "r2", "r3", "r4"]  # stopped, did not grind on
+    assert saved == ["r1"] and "403" in str(error)
+
+
+def test_isolated_refusals_do_not_stop_the_run_or_lose_jobs(monkeypatch):
+    _, saved, error = _run_with_descriptions(monkeypatch, [False, False, True, False, True, False])
+    assert error is None and sorted(saved) == ["r1", "r2", "r3", "r4", "r5", "r6"]
 
 
 def test_consecutive_429s_grow_the_cooldown(monkeypatch):

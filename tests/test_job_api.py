@@ -349,17 +349,18 @@ def test_admin_source_management(admin_client, monkeypatch):
     assert admin_client.post(f"{API}/admin/job-sources/{body['id']}/ingest").status_code == 409  # source off
 
 
-def test_admin_trigger_ingestion_runs_in_background(admin_client, monkeypatch, db_session):
-    import threading
+def test_admin_trigger_queues_a_run_for_the_scraper_engine(admin_client, monkeypatch, db_session):
+    from app.services import scheduler
 
     monkeypatch.setattr("app.config.JOB_INGESTION_ENABLED", True)
-    started = []
-    monkeypatch.setattr(threading, "Thread",
-                        lambda target, args, daemon: type("T", (), {"start": lambda self: started.append(args)})())
     source = create_source(db_session, name="Acme", provider="greenhouse", configuration={"board_token": "acme"})
+    offline = admin_client.post(f"{API}/admin/job-sources/{source.id}/ingest")
+    assert offline.status_code == 409 and "engine is not running" in offline.json()["detail"]
+
+    assert scheduler.claim_lease(db_session)  # an engine is up
     response = admin_client.post(f"{API}/admin/job-sources/{source.id}/ingest")
     assert response.status_code == 202 and response.json()["status"] == "running"
-    assert started and started[0][0] == source.id
+    assert response.json()["control"] == "queued" and response.json()["failure_class"] is None
     again = admin_client.post(f"{API}/admin/job-sources/{source.id}/ingest")
     assert again.status_code == 409  # run already in progress
     runs = admin_client.get(f"{API}/admin/job-ingestion-runs").json()

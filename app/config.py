@@ -88,6 +88,8 @@ MODEL_ROAST = _env("MODEL_ROAST", "gpt-4o")
 # ---------------------------------------------------------------------------
 RAZORPAY_KEY_ID = _env("RAZORPAY_KEY_ID", "")
 RAZORPAY_KEY_SECRET = _env("RAZORPAY_KEY_SECRET", "")
+# Set in Razorpay Dashboard -> Webhooks; not the same value as the key secret.
+RAZORPAY_WEBHOOK_SECRET = _env("RAZORPAY_WEBHOOK_SECRET", "")
 RAZORPAY_TIMEOUT_SECONDS = _env_int("RAZORPAY_TIMEOUT_SECONDS", 20, minimum=5, maximum=120)
 
 # ---------------------------------------------------------------------------
@@ -191,6 +193,21 @@ FREE_CREDIT_AMOUNT = _env_int("FREE_CREDIT_AMOUNT", 1, minimum=0, maximum=10)
 OPERATION_LEASE_SECONDS = _env_int("OPERATION_LEASE_SECONDS", 900, minimum=60, maximum=7200)
 MAX_OPERATIONS_PER_USER = _env_int("MAX_OPERATIONS_PER_USER", 100, minimum=10, maximum=1000)
 
+# The steps after a paid analysis are included in its price, up to these
+# limits.  They are far above normal use and exist to stop abuse.
+AI_STEP_LIMITS = {
+    "questions": _env_int("AI_QUESTIONS_PER_ANALYSIS", 10, minimum=1),
+    "suggestions": _env_int("AI_SUGGESTIONS_PER_ANALYSIS", 10, minimum=1),
+    "rewrite": _env_int("AI_REWRITES_PER_ANALYSIS", 50, minimum=1),
+    "generate": _env_int("AI_GENERATIONS_PER_ANALYSIS", 20, minimum=1),
+}
+# Per user per day (UTC), across all analyses.
+AI_DAILY_STEPS_PER_USER = _env_int("AI_DAILY_STEPS_PER_USER", 300, minimum=1)
+AI_DAILY_REPAIRS_PER_USER = _env_int("AI_DAILY_REPAIRS_PER_USER", 20, minimum=0)
+# Resume Roast is public: limit each visitor and the whole site per day (UTC).
+ROAST_DAILY_PER_VISITOR = _env_int("ROAST_DAILY_PER_VISITOR", 20, minimum=1)
+ROAST_DAILY_TOTAL = _env_int("ROAST_DAILY_TOTAL", 500, minimum=0)
+
 # ---------------------------------------------------------------------------
 # Rate limiting (in-process; see docs for multi-instance limitations)
 # ---------------------------------------------------------------------------
@@ -237,6 +254,11 @@ JOB_INGESTION_MAX_JOBS_PER_SOURCE = _env_int(
 )
 JOB_INGESTION_TIMEOUT_SECONDS = _env_int("JOB_INGESTION_TIMEOUT_SECONDS", 20, minimum=3, maximum=120)
 JOB_INGESTION_MAX_RETRIES = _env_int("JOB_INGESTION_MAX_RETRIES", 3, minimum=0, maximum=6)
+# A source whose scrape fails this many times in a row is stopped (marked
+# "blocked") and the admins are notified; it stays stopped until an admin
+# resets it. Within one run, the aggregator also gives up after this many
+# job descriptions in a row could not be fetched.
+JOB_SOURCE_FAILURE_LIMIT = _env_int("JOB_SOURCE_FAILURE_LIMIT", 3, minimum=1, maximum=20)
 JOB_INGESTION_USER_AGENT = _env(
     "JOB_INGESTION_USER_AGENT", "RezJdJobBot/1.0 (+https://rezjd.in)"
 )
@@ -259,14 +281,12 @@ HIRINGCAFE_TIMEOUT_SECONDS = _env_int("HIRINGCAFE_TIMEOUT_SECONDS", 40, minimum=
 HIRINGCAFE_MAX_RETRIES = _env_int("HIRINGCAFE_MAX_RETRIES", 5, minimum=1, maximum=10)
 HIRINGCAFE_DEFAULT_MAX_PAGES = _env_int("HIRINGCAFE_DEFAULT_MAX_PAGES", 10, minimum=1, maximum=100)
 
-# In-process scheduler (see app/services/scheduler.py). This only starts the
-# background tick loop; whether it actually runs ingestion is controlled by
-# the scheduler_settings row, editable from the admin panel.
+# Scraper engine (python -m app.scraper_engine). Whether scheduled scrapes run
+# is controlled by the scheduler_settings row, editable from the admin panel.
 # Minimum seconds between two requests to the same host (per process).
 JOB_INGESTION_MIN_INTERVAL_SECONDS = _env_float(
     "JOB_INGESTION_MIN_INTERVAL_SECONDS", 0.5, minimum=0.0, maximum=30.0
 )
-JOB_SCHEDULER_ENABLED = _env_bool("JOB_SCHEDULER_ENABLED", True)
 JOB_SCHEDULER_TICK_SECONDS = _env_int("JOB_SCHEDULER_TICK_SECONDS", 60, minimum=15, maximum=3600)
 # Company career-site collection (robots.txt-compliant, same-site only).
 CAREER_CRAWL_MAX_PAGES = _env_int("CAREER_CRAWL_MAX_PAGES", 25, minimum=1, maximum=50)
@@ -348,6 +368,11 @@ def validate_startup_config() -> list[str]:
 
     if not (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET):
         problems.append("RAZORPAY_KEY_ID/SECRET missing (payments will return 503)")
+    elif not RAZORPAY_WEBHOOK_SECRET:
+        problems.append(
+            "RAZORPAY_WEBHOOK_SECRET missing (buyers who close the page after paying "
+            "will not receive their purchase)"
+        )
         logger.warning("Razorpay credentials are not configured; payments will fail closed.")
 
     if not FIREBASE_DATABASE_URL:

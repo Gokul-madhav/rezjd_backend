@@ -1,7 +1,10 @@
-"""In-process scheduler for periodic job-source ingestion.
+"""Job-scraping loop of the scraper engine (``python -m app.scraper_engine``).
 
-Runs a lightweight tick (every ``JOB_SCHEDULER_TICK_SECONDS``) inside the
-FastAPI process. The global ``scheduler_settings`` row is a master on/off
+The API process never runs this; it only queues runs and edits settings in
+the database. The engine picks up queued runs every few seconds and runs a
+scheduling tick every ``JOB_SCHEDULER_TICK_SECONDS``.
+
+The global ``scheduler_settings`` row is a master on/off
 switch plus the *default* interval; each source can override its own
 interval (``JobSource.crawl_interval_minutes``), and ``JobSource.next_run_at``
 is the actual per-source due time, advanced after every run - scheduled or
@@ -9,15 +12,13 @@ manually triggered from the admin panel - via
 ``ingestion_service.advance_schedule``. Editing the admin panel changes
 behaviour immediately, no restart needed.
 
-Single collector: several API processes or deployments may share one
-database, but only the one holding the lease on the settings row
-(``lease_owner`` / ``lease_until``) runs scheduled scrapes and cleanup. The
-holder renews it every minute; if it stops, another takes over once the
-lease expires (``LEASE_SECONDS``).
+Single collector: several engines may share one database, but only the one
+holding the lease on the settings row (``lease_owner`` / ``lease_until``)
+does any work. The holder renews it every minute; if it stops, another takes
+over once the lease expires (``LEASE_SECONDS``).
 
-Caveat:
-* A tick that runs long (e.g. the RezJd aggregator's pagination) blocks the
-  next tick, not the API itself (APScheduler runs it in a worker thread).
+Queued ("Scrape now") and scheduled runs have one worker thread each, so a
+long or paused scheduled scrape does not hold up a manual one.
 """
 from __future__ import annotations
 
@@ -26,17 +27,21 @@ import os
 import socket
 import threading
 import uuid
-from datetime import timedelta
+from contextlib import contextmanager
+from datetime import timedelta, timezone
 
 from sqlalchemy import or_, update
 
 from app import config
-from app.db.job_models import SCHEDULER_SETTING_ID, SchedulerSetting
+from app.db.job_models import SCHEDULER_SETTING_ID, JobSource, SchedulerSetting
 from app.db.session import session_scope
 from app.services.jobs.ingestion_service import (
     advance_schedule,
+    claim_queued_run,
     delete_jobs_older_than,
     due_sources,
+    has_queued_run,
+    mark_orphaned_runs_failed,
     purge_old_records,
     run_ingestion,
     source_is_runnable,
@@ -47,10 +52,11 @@ logger = logging.getLogger(__name__)
 
 _scheduler = None
 
-# Identifies this server process as the lease holder.
+# Identifies this process as the lease holder.
 INSTANCE_ID = f"{socket.gethostname()[:120]}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 LEASE_SECONDS = max(180, 3 * config.JOB_SCHEDULER_TICK_SECONDS)
 _lease_notice_logged = False
+QUEUE_POLL_SECONDS = 5
 
 
 def claim_lease(db, now=None) -> bool:
@@ -78,7 +84,7 @@ def claim_lease(db, now=None) -> bool:
         owner = db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
         db.refresh(owner)
         logger.warning(
-            "Job scheduler idle: another server (%s) is collecting jobs for this database.", owner.lease_owner
+            "Scraper engine idle: another one (%s) is collecting jobs for this database.", owner.lease_owner
         )
         _lease_notice_logged = True
     elif held:
@@ -96,15 +102,72 @@ def release_lease(db) -> None:
     db.commit()
 
 
-def _renew_lease() -> None:
-    """Heartbeat: keep the lease while a long scrape is still running."""
+_state_lock = threading.RLock()
+_holding_lease = False
+_active_scrapes = 0
+
+
+def engine_online(settings: SchedulerSetting, now=None) -> bool:
+    """Whether some scraper engine is alive, judged by its lease."""
+    until = settings.lease_until
+    if not settings.lease_owner or until is None:
+        return False
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    return until > (now or utcnow())
+
+
+def _ensure_lease(db, now=None) -> bool:
+    """Hold the lease, tidying up after the previous engine on taking it over."""
+    global _holding_lease
+    with _state_lock:
+        held = claim_lease(db, now)
+        if held and not _holding_lease and _active_scrapes == 0:
+            orphaned = mark_orphaned_runs_failed(db)
+            if orphaned:
+                logger.warning("Marked %d interrupted ingestion run(s) as failed", orphaned)
+        _holding_lease = held
+        return held
+
+
+@contextmanager
+def _scraping():
+    global _active_scrapes
+    with _state_lock:
+        _active_scrapes += 1
+    try:
+        yield
+    finally:
+        with _state_lock:
+            _active_scrapes -= 1
+
+
+def _heartbeat() -> None:
+    """Keep the lease, also while a long scrape is running."""
     try:
         with session_scope() as db:
-            settings = get_or_create_settings(db)
-            if settings.enabled:
-                claim_lease(db)
+            _ensure_lease(db)
     except Exception:  # noqa: BLE001 - never crash the scheduler loop
-        logger.exception("Scheduler lease renewal failed")
+        logger.exception("Scraper lease renewal failed")
+
+
+def _process_queue() -> None:
+    """Run everything admins asked for with "Scrape now", oldest first."""
+    try:
+        with session_scope() as db:
+            # The check is a plain read: this polls often, and is mostly idle.
+            while has_queued_run(db) and _ensure_lease(db):
+                with _scraping():
+                    run = claim_queued_run(db)
+                    if run is None:
+                        return
+                    source = db.get(JobSource, run.source_id)
+                    run_ingestion(db, source, trigger="admin", run=run)
+                    # A manual run still advances the per-source schedule, so
+                    # the next automatic tick does not immediately repeat it.
+                    advance_schedule(db, source, get_or_create_settings(db).interval_minutes)
+    except Exception:  # noqa: BLE001 - never crash the scheduler loop
+        logger.exception("Queued ingestion failed")
 
 
 def get_or_create_settings(db) -> SchedulerSetting:
@@ -142,16 +205,6 @@ def run_sources(db, sources, *, trigger: str, default_interval_minutes: int, now
     return summary
 
 
-def run_all_enabled_sources(db, *, trigger: str = "admin") -> dict:
-    """Ingest every enabled source once regardless of its schedule (the admin "run all now" button)."""
-    from app.services.jobs.ingestion_service import enabled_sources
-
-    settings = get_or_create_settings(db)
-    return run_sources(
-        db, enabled_sources(db), trigger=trigger, default_interval_minutes=settings.interval_minutes
-    )
-
-
 def _tick() -> None:
     try:
         with session_scope() as db:
@@ -159,14 +212,15 @@ def _tick() -> None:
             if not settings.enabled:
                 return
             now = utcnow()
-            if not claim_lease(db, now):
+            if not _ensure_lease(db, now):
                 return
             due = due_sources(db, default_interval_minutes=settings.interval_minutes, now=now)
             if not due:
                 return
-            summary = run_sources(
-                db, due, trigger="schedule", default_interval_minutes=settings.interval_minutes, now=now
-            )
+            with _scraping():
+                summary = run_sources(
+                    db, due, trigger="schedule", default_interval_minutes=settings.interval_minutes, now=now
+                )
             try:
                 purge_old_records(db, now=now)
             except Exception:
@@ -215,45 +269,48 @@ def _sweep_old_jobs() -> None:
     try:
         with session_scope() as db:
             settings = get_or_create_settings(db)
-            if settings.cleanup_enabled and claim_lease(db):
+            if settings.cleanup_enabled and _ensure_lease(db):
                 run_job_cleanup(db, days=settings.cleanup_max_age_days, trigger="Automatic")
     except Exception:  # noqa: BLE001 - never crash the scheduler loop
         logger.exception("Old-job sweep failed")
 
 
 def start() -> None:
-    """Start the background tick loop. Safe to call multiple times (no-op if already running)."""
+    """Start the engine's background jobs (no-op if already running)."""
     global _scheduler
-    if not config.JOB_SCHEDULER_ENABLED or _scheduler is not None:
+    if _scheduler is not None:
         return
     from apscheduler.schedulers.background import BackgroundScheduler
 
+    _heartbeat()  # take the lease now, so the admin panel sees the engine at once
     _scheduler = BackgroundScheduler(daemon=True)
-    _scheduler.add_job(
-        _tick, "interval", seconds=config.JOB_SCHEDULER_TICK_SECONDS,
-        id="job_ingestion_tick", max_instances=1, coalesce=True,
-    )
-    _scheduler.add_job(
-        _renew_lease, "interval", seconds=60, id="collector_lease", max_instances=1, coalesce=True,
-    )
-    _scheduler.add_job(
-        _sweep_old_jobs, "interval", minutes=config.JOB_MAX_AGE_SWEEP_MINUTES,
-        id="old_job_sweep", max_instances=1, coalesce=True,
-    )
+    for job, trigger in (
+        (_tick, {"seconds": config.JOB_SCHEDULER_TICK_SECONDS}),
+        (_process_queue, {"seconds": QUEUE_POLL_SECONDS}),
+        (_heartbeat, {"seconds": 60}),
+        (_sweep_old_jobs, {"minutes": config.JOB_MAX_AGE_SWEEP_MINUTES}),
+    ):
+        _scheduler.add_job(job, "interval", max_instances=1, coalesce=True, **trigger)
     _scheduler.start()
     logger.info(
-        "Job scheduler started (tick every %ss, instance %s, R2 bucket %s)",
+        "Scraper engine started (tick every %ss, instance %s, R2 bucket %s)",
         config.JOB_SCHEDULER_TICK_SECONDS, INSTANCE_ID, config.R2_BUCKET or "disabled",
     )
 
 
 def stop() -> None:
-    global _scheduler
-    if _scheduler is not None:
-        _scheduler.shutdown(wait=False)
-        _scheduler = None
-        try:  # hand the lease over immediately instead of waiting for it to expire
-            with session_scope() as db:
-                release_lease(db)
-        except Exception:  # noqa: BLE001
-            logger.warning("Could not release the scheduler lease", exc_info=True)
+    """Stop working and hand the lease over at once. Scrapes in progress are cut
+    off by the process exiting; the jobs they already saved are kept."""
+    global _scheduler, _holding_lease
+    if _scheduler is None:
+        return
+    _scheduler.shutdown(wait=False)
+    _scheduler = None
+    try:
+        with session_scope() as db:
+            if _holding_lease:
+                mark_orphaned_runs_failed(db)
+            release_lease(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not release the scraper lease", exc_info=True)
+    _holding_lease = False
