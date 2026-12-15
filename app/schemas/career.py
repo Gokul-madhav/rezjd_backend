@@ -451,6 +451,18 @@ class ResumeDetailOut(ResumeOut):
     job_description: Optional[str] = None
 
 
+class LatestResumeTextOut(BaseModel):
+    """The newest generated resume as plain text, ready to tailor again."""
+
+    resume_id: UUID
+    title: str
+    target_role: Optional[str] = None
+    target_company: Optional[str] = None
+    version_number: int
+    created_at: datetime
+    text: str
+
+
 class ResumeVersionSummaryOut(ORMModel):
     id: UUID
     resume_id: UUID

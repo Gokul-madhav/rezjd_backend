@@ -14,13 +14,16 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Resume, ResumeVersion, User
 from app.deps import get_current_db_user, get_db
+from app import config
 from app.schemas.career import (
+    LatestResumeTextOut,
     ResumeDetailOut,
     ResumeOut,
     ResumeVersionOut,
     ResumeVersionSummaryOut,
 )
 from app.services.career import get_owned, resume_summary
+from app.services.latex_text import latex_to_text
 
 router = APIRouter(prefix="/resumes", tags=["resume-library"])
 
@@ -46,6 +49,39 @@ def list_resumes(
         )
     )
     return [ResumeOut(**resume_summary(db, resume)) for resume in resumes]
+
+
+@router.get("/latest/text", response_model=LatestResumeTextOut)
+def read_latest_resume_text(
+    user: User = Depends(get_current_db_user),
+    db: Session = Depends(get_db),
+):
+    """The newest generated resume as text, so it can be tailored to another job."""
+    row = db.execute(
+        select(ResumeVersion, Resume)
+        .join(Resume, Resume.id == ResumeVersion.resume_id)
+        .where(
+            ResumeVersion.user_id == user.id,
+            Resume.user_id == user.id,
+            ResumeVersion.generation_status == "succeeded",
+            ResumeVersion.latex_source.is_not(None),
+        )
+        .order_by(ResumeVersion.created_at.desc(), ResumeVersion.version_number.desc())
+        .limit(1)
+    ).first()
+    text = latex_to_text(row[0].latex_source) if row else ""
+    if not text:
+        raise _not_found("No generated resume yet.")
+    version, resume = row
+    return LatestResumeTextOut(
+        resume_id=resume.id,
+        title=resume.title,
+        target_role=resume.target_role,
+        target_company=resume.target_company,
+        version_number=version.version_number,
+        created_at=version.created_at,
+        text=text[: config.MAX_TEXT_CHARS],
+    )
 
 
 @router.get("/{resume_id}", response_model=ResumeDetailOut)
