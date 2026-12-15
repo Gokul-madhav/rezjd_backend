@@ -1,6 +1,9 @@
 """Which settings are used where, and that no secret can reach git."""
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -65,3 +68,12 @@ def test_committed_settings_hold_no_secrets():
     production = {**committed["shared"], **committed["production"]}
     assert production["APP_ENV"] == "production" and production["DEBUG"] == "false"
     assert "localhost" not in production["ALLOWED_ORIGINS"]
+
+
+@pytest.mark.parametrize("google,expected", [("/etc/key.json", ""), ("", "missing.json")])
+def test_a_missing_key_file_does_not_block_the_hosts_own_google_credentials(google, expected):
+    env = {**os.environ, "FIREBASE_SERVICE_ACCOUNT_FILE": "secrets/missing.json",
+           "GOOGLE_APPLICATION_CREDENTIALS": google}
+    out = subprocess.run([sys.executable, "-c", "from app import config; print(config.FIREBASE_SERVICE_ACCOUNT_FILE)"],
+                         cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout.strip()
+    assert Path(out).name == expected if expected else out == ""

@@ -104,6 +104,10 @@ if FIREBASE_SERVICE_ACCOUNT_FILE and not os.path.isabs(FIREBASE_SERVICE_ACCOUNT_
     FIREBASE_SERVICE_ACCOUNT_FILE = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), FIREBASE_SERVICE_ACCOUNT_FILE
     )
+    if not os.path.isfile(FIREBASE_SERVICE_ACCOUNT_FILE) and _env("GOOGLE_APPLICATION_CREDENTIALS"):
+        # environments.json names this file everywhere; a host that brings its
+        # own Google credentials does not have it and must not be blocked by it.
+        FIREBASE_SERVICE_ACCOUNT_FILE = ""
 FIREBASE_SERVICE_ACCOUNT_JSON = _env("FIREBASE_SERVICE_ACCOUNT_JSON", "")
 
 # Comma-separated allowlists.  Admin status is always resolved server-side;
