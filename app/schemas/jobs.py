@@ -314,6 +314,7 @@ class SchedulerSettingsOut(ORM):
     last_run_summary: Optional[str] = None
     lease_owner: Optional[str] = None      # server currently collecting jobs
     lease_until: Optional[datetime] = None
+    engine_online: bool = False             # a scraper engine process is alive
     this_server: Optional[str] = None       # the server answering this request
     r2_bucket: Optional[str] = None         # bucket this server stores descriptions in
 

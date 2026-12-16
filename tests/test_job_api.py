@@ -354,6 +354,7 @@ def test_admin_trigger_queues_a_run_for_the_scraper_engine(admin_client, monkeyp
 
     monkeypatch.setattr("app.config.JOB_INGESTION_ENABLED", True)
     source = create_source(db_session, name="Acme", provider="greenhouse", configuration={"board_token": "acme"})
+    admin_client.patch(f"{API}/admin/scheduler", json={"enabled": True})
     offline = admin_client.post(f"{API}/admin/job-sources/{source.id}/ingest")
     assert offline.status_code == 409 and "engine is not running" in offline.json()["detail"]
 

@@ -322,7 +322,10 @@ def _require_engine(db: Session) -> None:
             status_code=409,
             detail="API-triggered ingestion is disabled (JOB_INGESTION_ENABLED=false). Use the CLI.",
         )
-    if not scheduler_service.engine_online(scheduler_service.get_or_create_settings(db)):
+    settings = scheduler_service.get_or_create_settings(db)
+    if not settings.enabled:
+        raise HTTPException(status_code=409, detail="The scraper engine is turned off. Turn it on first.")
+    if not scheduler_service.engine_online(settings):
         raise HTTPException(
             status_code=409,
             detail="The scraper engine is not running. Start it (python -m app.scraper_engine), then try again.",
@@ -454,7 +457,12 @@ def job_health(_: AuthUser = Depends(require_admin), db: Session = Depends(get_d
 
 @router.get("/scheduler", response_model=SchedulerSettingsOut)
 def get_scheduler(_: AuthUser = Depends(require_admin), db: Session = Depends(get_db)):
-    out = SchedulerSettingsOut.model_validate(scheduler_service.get_or_create_settings(db))
+    return _scheduler_out(scheduler_service.get_or_create_settings(db))
+
+
+def _scheduler_out(settings) -> SchedulerSettingsOut:
+    out = SchedulerSettingsOut.model_validate(settings)
+    out.engine_online = scheduler_service.engine_online(settings)
     out.this_server = scheduler_service.INSTANCE_ID
     out.r2_bucket = config.R2_BUCKET or None
     return out
@@ -464,15 +472,23 @@ def get_scheduler(_: AuthUser = Depends(require_admin), db: Session = Depends(ge
 def update_scheduler(
     payload: SchedulerSettingsUpdate, _: AuthUser = Depends(require_admin), db: Session = Depends(get_db)
 ):
+    """Change the default interval, or switch the scraper engine on or off.
+
+    Off means off: scheduled scrapes do not start, and any scrape that is
+    running, paused or waiting is stopped. The engine process itself keeps
+    waiting, so switching on again needs no access to its machine.
+    """
     settings = scheduler_service.get_or_create_settings(db)
     data = payload.model_dump(exclude_unset=True)
-    if "enabled" in data:
+    if data.get("enabled") is not None:
         settings.enabled = data["enabled"]
-    if "interval_minutes" in data:
+    if data.get("interval_minutes") is not None:
         settings.interval_minutes = data["interval_minutes"]
     db.commit()
+    if data.get("enabled") is False:
+        run_control.stop_all(db)
     db.refresh(settings)
-    return settings
+    return _scheduler_out(settings)
 
 
 # ---------------------------------------------------------------------------

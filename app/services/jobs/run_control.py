@@ -100,6 +100,18 @@ def request_control(db: Session, run_id: uuid.UUID, action: str) -> JobIngestion
     return run
 
 
+def stop_all(db: Session) -> int:
+    """Stop every running or paused run and cancel the queued ones. Jobs already saved are kept."""
+    stopped = 0
+    for run_id in list(db.scalars(select(JobIngestionRun.id).where(JobIngestionRun.status == "running"))):
+        try:
+            request_control(db, run_id, "stop")
+            stopped += 1
+        except (LookupError, RunNotRunning):
+            continue  # it finished in the meantime
+    return stopped
+
+
 def _read_flag(run_id: uuid.UUID) -> Optional[str]:
     try:
         with session_scope() as s:

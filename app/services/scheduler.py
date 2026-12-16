@@ -30,7 +30,8 @@ import uuid
 from contextlib import contextmanager
 from datetime import timedelta, timezone
 
-from sqlalchemy import or_, update
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app import config
 from app.ai.engine import purge_expired_cache
@@ -171,21 +172,34 @@ def _process_queue() -> None:
         logger.exception("Queued ingestion failed")
 
 
+def switched_on(db) -> bool:
+    """The admin panel's on/off switch, read fresh: it may change mid-round."""
+    return bool(db.scalar(select(SchedulerSetting.enabled).where(SchedulerSetting.id == SCHEDULER_SETTING_ID)))
+
+
 def get_or_create_settings(db) -> SchedulerSetting:
     settings = db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
     if settings is None:
         settings = SchedulerSetting(id=SCHEDULER_SETTING_ID, enabled=False, interval_minutes=360)
         db.add(settings)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:  # another request created it at the same moment
+            db.rollback()
+            return db.get(SchedulerSetting, SCHEDULER_SETTING_ID)
         db.refresh(settings)
     return settings
 
 
-def run_sources(db, sources, *, trigger: str, default_interval_minutes: int, now=None) -> dict:
-    """Ingest each given source once, advancing its schedule; never raises."""
+def run_sources(db, sources, *, trigger: str, default_interval_minutes: int, now=None, keep_going=None) -> dict:
+    """Ingest each given source once, advancing its schedule; never raises.
+
+    ``keep_going`` is asked before each source, so a long round can be ended."""
     now = now or utcnow()
     summary = {"sources_run": 0, "sources_failed": 0, "sources_skipped": 0, "created": 0, "updated": 0}
     for source in sources:
+        if keep_going is not None and not keep_going():
+            break
         runnable, _reason = source_is_runnable(source, now)
         if not runnable or source.source_status == "blocked":
             # Blocked / cooling down: never re-request a site that said no.
@@ -220,7 +234,8 @@ def _tick() -> None:
                 return
             with _scraping():
                 summary = run_sources(
-                    db, due, trigger="schedule", default_interval_minutes=settings.interval_minutes, now=now
+                    db, due, trigger="schedule", default_interval_minutes=settings.interval_minutes, now=now,
+                    keep_going=lambda: switched_on(db),
                 )
             try:
                 purge_old_records(db, now=now)

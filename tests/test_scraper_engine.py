@@ -52,7 +52,10 @@ def test_run_all_is_queued_by_the_api_and_done_by_the_engine(client, auth_as, db
                         lambda self, cfg, client=None: fetched.append(cfg["board_token"]) or [gh_job(1)])
     auth_as("admin-1", "admin@example.com", admin=True)
 
-    assert client.post(f"{API}/scheduler/run-now").status_code == 409  # no engine yet
+    off = client.post(f"{API}/scheduler/run-now")
+    assert off.status_code == 409 and "turned off" in off.json()["detail"]
+    assert client.patch(f"{API}/scheduler", json={"enabled": True}).json()["engine_online"] is False
+    assert "not running" in client.post(f"{API}/scheduler/run-now").json()["detail"]
     scheduler._heartbeat()
     assert client.post(f"{API}/scheduler/run-now").json()["queued"] == 1
     assert client.post(f"{API}/scheduler/run-now").json()["queued"] == 0  # already waiting
@@ -64,6 +67,48 @@ def test_run_all_is_queued_by_the_api_and_done_by_the_engine(client, auth_as, db
     assert (run.status, run.trigger, run.records_created) == ("succeeded", "admin", 1)
     assert db_session.scalar(select(Job.title)) is not None
     assert good.next_run_at is not None
+
+
+def test_turning_the_engine_off_stops_everything_until_it_is_turned_on(client, auth_as, db_session, monkeypatch):
+    first, second, third = (_source(db_session, name) for name in ("One", "Two", "Three"))
+    auth_as("admin-1", "admin@example.com", admin=True)
+    switch = lambda on: client.patch(f"{API}/scheduler", json={"enabled": on}).json()  # noqa: E731
+    switch(True)
+    scheduler._heartbeat()
+    fetched = []
+
+    def fetch(self, cfg, client=None):
+        fetched.append(cfg["board_token"])
+        if len(fetched) == 1:  # turned off while the first of three is being scraped
+            assert switch(False)["enabled"] is False
+        return [gh_job(1)]
+
+    monkeypatch.setattr(GreenhouseConnector, "fetch_jobs", fetch)
+    for source in (first, second, third):
+        source.next_run_at = utcnow() - timedelta(minutes=5)
+    db_session.commit()
+    scheduler._tick()
+    assert len(fetched) == 1
+    scheduler._tick()
+    assert len(fetched) == 1
+    assert switch(True)["engine_online"] is True
+    scheduler._tick()
+    assert len(fetched) == 3 and len(set(fetched)) == 3
+
+    running = start_run(db_session, first, "admin")
+    waiting = start_run(db_session, second, "admin", queued=True)
+    switch(False)
+    db_session.expire_all()
+    assert run_control.control_state(running) == "stopping"
+    assert waiting.status == "failed" and claim_queued_run(db_session) is None
+
+
+def test_settings_row_created_by_two_requests_at_once(db_session, monkeypatch):
+    scheduler.get_or_create_settings(db_session)
+    db_session.expunge_all()
+    real, answers = db_session.get, [None]  # the first look finds nothing yet
+    monkeypatch.setattr(db_session, "get", lambda *a, **k: answers.pop() if answers else real(*a, **k))
+    assert scheduler.get_or_create_settings(db_session).interval_minutes == 360
 
 
 def test_queued_run_can_be_cancelled_but_not_paused(db_session):
