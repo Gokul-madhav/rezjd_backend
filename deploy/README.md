@@ -84,6 +84,11 @@ docker compose -f deploy/docker-compose.scraper.yml logs -f
 It is limited to half a CPU; set `SCRAPER_CPUS` in `deploy/.env` to change that.
 After `git pull`, run the same `up -d --build` command to update it.
 
+**Beside the API on Render** (no extra service): set `RUN_SCRAPER_ENGINE=true` in
+the service's Environment. The API then starts the engine, and starts it again
+if it dies. Delete the setting once the engine runs on another machine. A free
+Render service sleeps when nobody visits, and scraping stops while it sleeps.
+
 On a separate machine, its `environments.secrets.json` needs only `DATABASE_URL`, `R2_*`, `ADMIN_*`
 and any `JOB_*`, `HIRINGCAFE_*` or `CAREER_*` settings. Leave the OpenAI,
 Razorpay and Firebase secrets off it. `R2_*` must match the API's values.

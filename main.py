@@ -16,12 +16,13 @@ from contextlib import asynccontextmanager
 from typing import Awaitable, Callable
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import config
+from app import config, engine_process
 from app.db.session import DatabaseUnavailable, check_database, dispose_engine
 from app.logging_config import configure_logging
 from app.routers import (
@@ -55,8 +56,12 @@ configure_logging()
 async def lifespan(app: FastAPI):
     config.validate_startup_config()
     logger.info("RezJd API starting (env=%s)", config.APP_ENV)
-    # Job scraping is a separate process: python -m app.scraper_engine
+    # Job scraping is a separate process: python -m app.scraper_engine. It is
+    # started from here only when RUN_SCRAPER_ENGINE=true.
+    scraper = engine_process.start_if_enabled()
     yield
+    if scraper is not None:
+        await run_in_threadpool(scraper.stop)
     dispose_engine()
     logger.info("RezJd API shutting down")
 

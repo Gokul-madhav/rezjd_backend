@@ -292,6 +292,8 @@ HIRINGCAFE_DEFAULT_MAX_PAGES = _env_int("HIRINGCAFE_DEFAULT_MAX_PAGES", 10, mini
 
 # Scraper engine (python -m app.scraper_engine). Whether scheduled scrapes run
 # is controlled by the scheduler_settings row, editable from the admin panel.
+# True: the API starts the engine as a child process (app/engine_process.py).
+RUN_SCRAPER_ENGINE = _env_bool("RUN_SCRAPER_ENGINE", False)
 # Minimum seconds between two requests to the same host (per process).
 JOB_INGESTION_MIN_INTERVAL_SECONDS = _env_float(
     "JOB_INGESTION_MIN_INTERVAL_SECONDS", 0.5, minimum=0.0, maximum=30.0
