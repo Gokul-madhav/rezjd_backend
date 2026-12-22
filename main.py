@@ -24,6 +24,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import config, engine_process
 from app.db.session import DatabaseUnavailable, check_database, dispose_engine
+from app.docs_access import install_protected_docs
 from app.logging_config import configure_logging
 from app.routers import (
     admin,
@@ -218,7 +219,7 @@ app = FastAPI(
     description="GPT-powered ATS-friendly resume builder with gap analysis and scoring.",
     version="1.0.0",
     lifespan=lifespan,
-    # Keep interactive docs in development only.
+    # Open docs outside production only; see install_protected_docs below.
     docs_url="/docs" if config.APP_ENV != "production" else None,
     redoc_url=None,
     openapi_url="/openapi.json" if config.APP_ENV != "production" else None,
@@ -315,6 +316,10 @@ app.include_router(admin_jobs.router, prefix="/api/v1")
 app.include_router(admin_ai.router, prefix="/api/v1")
 app.include_router(dashboard.router, prefix="/api/v1")
 app.include_router(assistant.router, prefix="/api/v1")
+
+
+# Production docs: only with ENABLE_DOCS and DOCS_PASSWORD.
+install_protected_docs(app)
 
 
 @app.get("/")

@@ -205,6 +205,8 @@ Admin: `/admin/analytics`.
 | Variable | Default | Purpose |
 |---|---|---|
 | `APP_ENV` | `development` | `production` disables docs and enables HSTS |
+| `ENABLE_DOCS` | `false` | serves `/docs` in production behind a login; needs `DOCS_PASSWORD` |
+| `DOCS_USERNAME` / `DOCS_PASSWORD` | `docs` / empty | login for the production docs; password of 12+ characters |
 | `REZJD_STORE` | `firebase` | `firebase` or test-only `memory` |
 | `ALLOWED_ORIGINS` | localhost + rezjd.in | exact CORS allowlist |
 | `MAX_UPLOAD_BYTES` | 5 MB | upload cap |

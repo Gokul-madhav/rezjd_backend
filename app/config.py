@@ -63,6 +63,18 @@ def _env_list(name: str, default: Iterable[str] = ()) -> tuple[str, ...]:
 APP_ENV = _env("APP_ENV", "development").lower()
 DEBUG = _env_bool("DEBUG", APP_ENV == "development")
 
+# API docs (/docs) in production: off unless ENABLE_DOCS is true and
+# DOCS_PASSWORD has at least DOCS_PASSWORD_MIN_CHARS characters.
+ENABLE_DOCS = _env_bool("ENABLE_DOCS", False)
+DOCS_USERNAME = _env("DOCS_USERNAME", "docs") or "docs"
+DOCS_PASSWORD = _env("DOCS_PASSWORD", "")
+DOCS_PASSWORD_MIN_CHARS = 12
+
+
+def docs_password_ok() -> bool:
+    return len(DOCS_PASSWORD) >= DOCS_PASSWORD_MIN_CHARS
+
+
 # Persistence backend for billing/payment/telemetry state.
 # "firebase" is the only production-safe value; "memory" is test-only.
 STORE_BACKEND = _env("REZJD_STORE", "firebase").lower()
@@ -372,6 +384,13 @@ def validate_startup_config() -> list[str]:
     if "*" in ALLOWED_ORIGINS:
         problems.append("ALLOWED_ORIGINS must not contain '*' when credentials are enabled")
         logger.error("ALLOWED_ORIGINS contains a wildcard; refusing wildcard CORS.")
+
+    if APP_ENV == "production" and ENABLE_DOCS and not docs_password_ok():
+        problems.append("ENABLE_DOCS is on but DOCS_PASSWORD is missing or too short")
+        logger.error(
+            "ENABLE_DOCS needs a DOCS_PASSWORD of at least %d characters; /docs stays off.",
+            DOCS_PASSWORD_MIN_CHARS,
+        )
 
     if not OPENAI_API_KEY:
         problems.append("OPENAI_API_KEY missing (GPT endpoints will return 503)")
