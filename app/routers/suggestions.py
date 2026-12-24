@@ -22,6 +22,7 @@ from app.deps import (
 )
 from app.models import Suggestion, SuggestionsRequest, SuggestionsResponse
 from app.rate_limit import user_rate_limit
+from app.ai.style import stated_facts
 from app.services import suggestions as suggestion_service
 from app.services.gpt_service import REWRITE_STYLES, generate_suggestions, rewrite_sentence
 from app.services.store import AppStore
@@ -145,7 +146,7 @@ async def regenerate_suggestion(
             supporting_context=answers,
             jd_text=payload.jd_text,
             previous_attempt=payload.previous_attempt,
-            source_text=payload.resume_text + "\n" + answers,
+            source_text=payload.resume_text + "\n" + stated_facts(answers),
             ctx=AIContext(uid=user.uid, workflow_id=payload.operation_id),
         )
     except HTTPException:

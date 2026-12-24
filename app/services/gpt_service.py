@@ -16,7 +16,7 @@ from typing import Any, List, Optional
 from fastapi import HTTPException
 from openai import OpenAI
 
-from app.ai import deterministic, fact_check
+from app.ai import deterministic, edits, fact_check, style as wording
 from app.ai.engine import AIContext, AITaskError, get_settings, run_task, strip_fences
 from app.config import OPENAI_API_KEY, OPENAI_MAX_RETRIES, OPENAI_TIMEOUT_SECONDS
 from app.models import (
@@ -30,6 +30,7 @@ from app.models import (
     SuggestionsResponse,
     SuggestionValidation,
 )
+from app.services.latex_compiler import ONE_PAGE_MARK
 from app.services.templates import get_template
 
 logger = logging.getLogger(__name__)
@@ -142,6 +143,7 @@ def analyze_resume_jd(
 
     breakdown = deterministic.aggregate_scores(data.get("ats"), data.get("match"), facts, coverage)
     gaps = [str(g).strip()[:500] for g in data.get("gaps") or [] if str(g).strip()][:20]
+    gaps = deterministic.drop_false_gaps(gaps, resume_text)
     if not gaps:
         gaps = ["No specific gaps were identified against this job description."]
     issues = deterministic.formatting_issues(facts)
@@ -192,16 +194,20 @@ def generate_questions(
         ctx=ctx,
     ).data
 
+    entries = edits.resume_entries(resume_text)
     details: list[QuestionDetail] = []
     for item in data.get("questions") or []:
         if isinstance(item, dict):
             text = str(item.get("question") or "").strip()
             why = str(item.get("why") or "").strip()
             optional = bool(item.get("optional", False))
+            about = str(item.get("about") or "")
         else:
-            text, why, optional = str(item).strip(), "", False
+            text, why, optional, about = str(item).strip(), "", False, ""
         if text:
-            details.append(QuestionDetail(question=text[:1000], why=why[:600], optional=optional))
+            entry = edits.resolve_entry(about, entries)
+            details.append(QuestionDetail(question=text[:1000], why=why[:600], optional=optional,
+                                          about=entry.title if entry else None))
     details = details[:max_questions]
     if not details:
         raise AITaskError("Question generation returned no questions.", "invalid_output")
@@ -231,9 +237,12 @@ def _detected_issues_block(facts: dict[str, Any]) -> str:
 
 
 def build_suggestions(
-    raw_items: list[Any], *, resume_text: str, source_text: str, limit: int
+    raw_items: list[Any], *, resume_text: str, source_text: str, limit: int,
+    jd_text: str = "", answers: str = "",
 ) -> list[Suggestion]:
     """Turn raw model items into validated suggestions (drops unusable ones)."""
+    entries = edits.resume_entries(resume_text)
+    weak_texts = [w["text"].casefold() for w in deterministic.resume_facts(resume_text)["weak_openers"]]
     out: list[Suggestion] = []
     seen: set[str] = set()
     for item in raw_items:
@@ -245,9 +254,39 @@ def build_suggestions(
         kind = item.get("type") if item.get("type") in _VALID_TYPES else ("rewrite" if original else "addition")
         if kind == "rewrite" and not original:
             kind = "addition"
+        if kind == "addition" and original:
+            # New facts merged into an existing bullet replace that bullet.
+            kind = "rewrite" if fact_check.original_is_from_resume(original, resume_text) else kind
+            original = original if kind == "rewrite" else None
         # A "rewrite" must rewrite something that is really in the resume.
         if kind == "rewrite" and not fact_check.original_is_from_resume(original, resume_text):
             continue
+        if kind == "structure" and edits.is_already_first(text, entries):
+            continue
+        section = str(item.get("section") or "Experience").strip()[:100] or "Experience"
+        target = str(item.get("target") or "").strip()[:300] or None
+        if kind != "structure":
+            text = wording.polish(text, source_text)
+            if wording.is_not_resume_text(text):
+                continue
+        if kind == "rewrite":
+            low = original.casefold()
+            weak = any(w[:80] in low or low in w for w in weak_texts)
+            if wording.rewrite_problem(original, text, jd_text=jd_text, answers=answers, weak_opener=weak):
+                continue
+        if kind == "addition" and wording.is_skill_list(text):
+            section = "Skills"
+        if kind == "addition" and edits.section_key(section) == "skills":
+            target = edits.skill_category(target, resume_text)
+        unplaced = False
+        if kind == "addition" and edits.section_key(section) != "skills":
+            # The heading decides the section, so a project's bullet can never
+            # be filed under Experience.
+            entry = edits.resolve_entry(target, entries)
+            target = entry.title if entry else None
+            if entry:
+                section = "Projects" if entry.section == "projects" else "Experience"
+            unplaced = entry is None and bool(entries) and edits.section_key(section) in edits.ENTRY_SECTIONS
         needs_info = item.get("needs_info")
         needs_info = str(needs_info).strip()[:1000] if isinstance(needs_info, str) and needs_info.strip() else None
         verdict = fact_check.check_suggestion(
@@ -256,6 +295,10 @@ def build_suggestions(
         )
         if verdict["status"] == "rejected":
             continue
+        if unplaced:
+            verdict["status"] = "needs_confirmation"
+            verdict["flags"].append({"code": "placement_unclear", "values": []})
+            verdict["messages"].append(fact_check._FLAG_MESSAGES["placement_unclear"])
         key = text.casefold()
         if key in seen:
             continue
@@ -264,7 +307,8 @@ def build_suggestions(
         evidence = item.get("evidence")
         out.append(Suggestion(
             id=str(uuid.uuid4()),
-            section=str(item.get("section") or "Experience").strip()[:100] or "Experience",
+            section=section,
+            target=target if kind == "addition" else None,
             original=original[:8000] if original else None,
             suggestion=text[:8000],
             reason=str(item.get("reason") or "").strip()[:2000],
@@ -278,8 +322,20 @@ def build_suggestions(
             validation=SuggestionValidation(**verdict),
             status="needs_clarification" if needs_info else "pending",
         ))
-    out.sort(key=lambda s: (_IMPACT_ORDER[s.impact], s.type == "structure"))
+    # What the candidate told us comes first, then by impact.
+    out.sort(key=lambda s: (s.type == "structure", s.type != "addition", _IMPACT_ORDER[s.impact]))
     return out[:limit]
+
+
+def _unused_answers(answered: List[QAPair], suggestions: List[Suggestion]) -> List[QAPair]:
+    """Answers that state a fact no suggestion picked up."""
+    used = [wording._stems(s.suggestion) for s in suggestions if s.type != "structure"]
+    unused = []
+    for qa in answered:
+        facts = wording._stems(wording.stated_facts(qa.answer))
+        if len(facts) >= 4 and not any(len(facts & text) >= min(4, len(facts) * 0.4) for text in used):
+            unused.append(qa)
+    return unused
 
 
 def generate_suggestions(
@@ -293,23 +349,40 @@ def generate_suggestions(
     coverage = deterministic.keyword_coverage(resume_text, jd_text)
     limit = max(4, min(30, _as_int(get_settings().get("generation", {}).get("max_suggestions"), 14)))
 
-    result = run_task(
-        "resume_suggestions",
-        {
-            "resume_text": resume_text,
-            "job_description": jd_text,
-            "qa_pairs": qa_block,
-            "missing_skills": ", ".join(coverage["missing"]) or "None measured.",
-            "detected_issues": _detected_issues_block(facts),
-            "max_suggestions": limit,
-        },
-        ctx=ctx,
-    )
-    source_text = resume_text + "\n" + "\n".join(qa.answer for qa in answered)
-    suggestions = build_suggestions(
-        result.data.get("suggestions") or [], resume_text=resume_text, source_text=source_text, limit=limit
-    )
-    response = SuggestionsResponse(suggestions=suggestions)
+    entries = edits.resume_entries(resume_text)
+    variables = {
+        "resume_text": resume_text,
+        "resume_entries": "\n".join(f"- [{e.section}] {e.title}" for e in entries) or "None detected.",
+        "job_description": jd_text,
+        "qa_pairs": qa_block,
+        "missing_skills": ", ".join(coverage["missing"]) or "None measured.",
+        "detected_issues": _detected_issues_block(facts),
+        "max_suggestions": limit,
+    }
+    result = run_task("resume_suggestions", variables, ctx=ctx)
+    # Only what the candidate says they did counts as evidence, not the tools
+    # they say they have never used.
+    stated = "\n".join(wording.stated_facts(qa.answer) for qa in answered)
+    checks = {"resume_text": resume_text, "source_text": resume_text + "\n" + stated,
+              "limit": limit, "jd_text": jd_text, "answers": stated}
+    raw = list(result.data.get("suggestions") or [])
+    suggestions = build_suggestions(raw, **checks)
+
+    unused = _unused_answers(answered, suggestions)
+    if unused:
+        # One follow-up for the answers the first pass skipped.
+        try:
+            extra = run_task("resume_suggestions", {
+                **variables,
+                "qa_pairs": "\n\n".join(f"[Q{i + 1}] {qa.question}\n[A{i + 1}] {qa.answer.strip()}"
+                                        for i, qa in enumerate(unused)),
+                "detected_issues": "Do step 1 only: one addition for each answer above. No rewrites.",
+                "max_suggestions": len(unused),
+            }, ctx=ctx)
+            suggestions = build_suggestions(list(extra.data.get("suggestions") or []) + raw, **checks)
+        except AITaskError:
+            logger.warning("Follow-up for %d unused answer(s) failed", len(unused))
+    response = SuggestionsResponse(suggestions=suggestions, targets=[e.title for e in entries][:60])
     # Carried to the router for persistence; not part of the public schema.
     response._prompt = (result.prompt_version_id, result.prompt_label)
     return response
@@ -337,7 +410,7 @@ def rewrite_sentence(
         ctx=ctx,
         use_cache=False,
     )
-    text = str(result.data.get("suggestion") or "").strip()
+    text = wording.polish(str(result.data.get("suggestion") or ""), source_text)
     needs_info = result.data.get("needs_info")
     needs_info = str(needs_info).strip()[:1000] if isinstance(needs_info, str) and needs_info.strip() else None
     verdict = fact_check.check_suggestion(
@@ -466,7 +539,7 @@ def _accepted_block(accepted: List[Suggestion]) -> str:
         elif s.original:
             lines.append(f"[{s.section}] REPLACE: {s.original}\n    WITH: {text}")
         else:
-            lines.append(f"[{s.section}] ADD: {text}")
+            lines.append(f"[{s.section}{' / ' + s.target if s.target else ''}] ADD: {text}")
     return "\n".join(lines) or "None."
 
 
@@ -477,10 +550,12 @@ def resume_source_text(resume_text: str, accepted_suggestions: List[Suggestion])
 
 def resume_integrity_warnings(latex: str, resume_text: str,
                               accepted_suggestions: List[Suggestion]) -> List[str]:
-    """Statements in the final LaTeX that the user's material does not support."""
+    """Statements the user's material does not support, and approved points gone astray."""
     return fact_check.unsupported_resume_content(
         latex, resume_source_text(resume_text, accepted_suggestions)
-    )
+    ) + edits.placement_problems(latex, resume_text, accepted_suggestions) + [
+        f"Left out of this version: {item}" for item in edits.missing_content(latex, resume_text)
+    ]
 
 
 def generate_latex_resume(
@@ -504,12 +579,14 @@ def generate_latex_resume(
             "1-2": "Use as many pages as the content requires (1 or 2).",
         }.get(tmpl["pages"], "")
 
+    # Approved edits are applied here, in code; the model only typesets.
+    edited_resume, remaining = edits.apply_changes(resume_text, accepted_suggestions)
     variables = {
         "preamble": preamble,
         "template_instructions": tmpl["instructions"],
         "page_requirement": page_note,
-        "resume_text": resume_text,
-        "accepted_improvements": _accepted_block(accepted_suggestions),
+        "resume_text": edited_resume,
+        "accepted_improvements": _accepted_block(remaining),
         "corrections": "",
     }
 
@@ -525,21 +602,38 @@ def generate_latex_resume(
     # in the resume or an approved change. One corrective re-ask is allowed.
     source = resume_source_text(resume_text, accepted_suggestions)
     unsupported = fact_check.unsupported_resume_content(body, source)
-    if unsupported:
-        variables["corrections"] = (
-            "CORRECTION REQUIRED - a previous draft contained statements that are NOT in the "
-            "resume data or the approved changes. Do not include them or anything like them:\n"
-            + "\n".join(f"- {item}" for item in unsupported)
-        )
+    misplaced = edits.placement_problems(body, resume_text, accepted_suggestions)
+    dropped = edits.missing_content(body, edited_resume)
+    if unsupported or misplaced or dropped:
+        notes = []
+        if dropped:
+            notes.append("CORRECTION REQUIRED - a previous draft left out this real content. Include all of it:\n"
+                         + "\n".join(f"- {item}" for item in dropped))
+        if unsupported:
+            notes.append(
+                "CORRECTION REQUIRED - a previous draft contained statements that are NOT in the "
+                "resume data or the approved changes. Do not include them or anything like them:\n"
+                + "\n".join(f"- {item}" for item in unsupported)
+            )
+        if misplaced:
+            notes.append("CORRECTION REQUIRED - fix the position of these points:\n"
+                         + "\n".join(f"- {item}" for item in misplaced))
+        variables["corrections"] = "\n\n".join(notes)
         try:
             retry = _generate(use_cache=False)
         except AITaskError:
             retry = None
-        if retry and len(fact_check.unsupported_resume_content(retry, source)) < len(unsupported):
+        if retry and (
+            len(fact_check.unsupported_resume_content(retry, source))
+            + len(edits.placement_problems(retry, resume_text, accepted_suggestions))
+            + len(edits.missing_content(retry, edited_resume))
+        ) < len(unsupported) + len(misplaced) + len(dropped):
             body = retry
 
     # The preamble is injected in Python - guaranteed correct every time.
-    full_latex = preamble.strip() + "\n" + body.strip()
+    # The mark tells the compiler to check that the PDF really is one page.
+    one_page = target_pages == 1 or (target_pages is None and tmpl["pages"] == "1")
+    full_latex = preamble.strip() + "\n" + (ONE_PAGE_MARK + "\n" if one_page else "") + edits.printable_bars(body.strip())
 
     # Invisible 1pt white watermark before \end{document} so a re-uploaded
     # RezJd resume can be recognised. Needs a color package; skipped when the

@@ -29,10 +29,39 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
 
 
 def extract_text_from_docx(file_bytes: bytes) -> str:
-    """Extract all text from a DOCX file."""
+    """Extract all text from a DOCX file, in reading order.
+
+    Many resume templates lay content out in tables and put contact details in
+    the page header, so both are read as well as plain paragraphs.
+    """
     doc = Document(io.BytesIO(file_bytes))
-    paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-    return "\n".join(paragraphs).strip()
+    lines: list[str] = []
+
+    def read(container) -> None:
+        for block in container.iter_inner_content():
+            if not hasattr(block, "rows"):
+                if block.text.strip():
+                    lines.append(block.text)
+                continue
+            for row in block.rows:
+                # A merged cell is returned once per column it spans.
+                cells = list({id(cell._tc): cell for cell in row.cells}.values())
+                texts = [cell.text.strip() for cell in cells]
+                if len([t for t in texts if t]) > 1 and not any("\n" in t for t in texts):
+                    lines.append(" | ".join(t for t in texts if t))
+                else:
+                    for cell in cells:
+                        read(cell)
+
+    first = doc.sections[0] if doc.sections else None
+    if first is not None:
+        read(first.header)
+        if first.different_first_page_header_footer:
+            read(first.first_page_header)
+    read(doc)
+    if first is not None:
+        read(first.footer)
+    return "\n".join(lines).strip()
 
 
 def extract_text(file_bytes: bytes, filename: str) -> str:

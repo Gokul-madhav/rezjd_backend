@@ -16,6 +16,7 @@ Repair loop:
   validate -> compile -> on error: GPT repair -> compile again  (MAX_RETRIES = 2)
 """
 import asyncio
+import io
 import logging
 import re
 import shutil
@@ -420,7 +421,50 @@ async def _compile_with_texlive(
 # ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
+ONE_PAGE_MARK = "% rezjd: fit on 1 page"
+
+# Tighter layouts tried in order when a one-page resume runs over. Text and
+# content never change, and the smallest body size stays readable (8.6pt).
+_TIGHTER = (
+    r"\linespread{0.94}\addtolength{\textheight}{0.35in}\addtolength{\topmargin}{-0.1in}",
+    r"\linespread{0.92}\addtolength{\textheight}{0.45in}\addtolength{\topmargin}{-0.15in}"
+    r"\AtBeginDocument{\renewcommand{\small}{\fontsize{8.6}{10}\selectfont}}",
+)
+
+
+def _page_count(pdf_bytes: bytes) -> int:
+    import pdfplumber
+
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            return len(pdf.pages)
+    except Exception:
+        return 0
+
+
 async def compile_latex(
+    latex_source: str,
+    repair_fn: Callable[[str, str], Awaitable[str]],
+) -> CompileResult:
+    """Compile, then tighten the spacing of a one-page resume that runs over."""
+    result = await _compile_pipeline(latex_source, repair_fn)
+    if not result.success or result.attempts > 1 or ONE_PAGE_MARK not in latex_source:
+        return result
+    if await asyncio.to_thread(_page_count, result.pdf_bytes) <= 1:
+        return result
+
+    async def no_repair(_error: str, _source: str) -> str:
+        return ""
+
+    for tighter in _TIGHTER:
+        source = latex_source.replace("\\begin{document}", tighter + "\n\\begin{document}", 1)
+        fitted = await _compile_pipeline(source, no_repair)
+        if fitted.success and await asyncio.to_thread(_page_count, fitted.pdf_bytes) == 1:
+            return fitted
+    return result  # too much content for one page: keep the normal layout
+
+
+async def _compile_pipeline(
     latex_source: str,
     repair_fn: Callable[[str, str], Awaitable[str]],
 ) -> CompileResult:

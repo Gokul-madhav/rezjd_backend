@@ -153,6 +153,21 @@ def keyword_coverage(resume_text: str, jd_text: str) -> dict[str, Any]:
     return {"jd_skills": jd_skills, "matched": matched, "missing": missing, "coverage": coverage}
 
 
+_ABSENT = re.compile(r"^\s*(?:no|missing|lacks?|lacking|does not mention|absent)\b", re.IGNORECASE)
+
+
+def drop_false_gaps(gaps: list[str], resume_text: str) -> list[str]:
+    """Remove "No mention of X" gaps when every skill they name is in the resume."""
+    have = {s.casefold() for s in extract_skills(resume_text or "", limit=400)}
+    kept = []
+    for gap in gaps:
+        named = {s.casefold() for s in extract_skills(gap, limit=20)}
+        if _ABSENT.match(gap) and named and named <= have:
+            continue
+        kept.append(gap)
+    return kept
+
+
 def document_plausibility(resume_text: str, jd_text: str) -> tuple[str, list[str]]:
     """Cheap pre-check before any paid call.
 

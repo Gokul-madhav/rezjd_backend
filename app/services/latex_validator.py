@@ -21,9 +21,13 @@ class ValidationResult:
 
 
 # Special chars that must be escaped outside of commands/math
-_SPECIAL_RE = re.compile(r'(?<!\\)[&%#_~^]')
+_SPECIAL_RE = re.compile(r'(?<!\\)[&#_^]')
 # Lines that are safe to skip (commands, comments, math, urls)
 _SAFE_LINE_RE = re.compile(r'^\s*(%|\\|.*\$.*\$|.*\\href|.*\\url)', re.IGNORECASE)
+
+
+_TABLE_BEGIN_RE = re.compile(r'\\begin\{(?:tabular[xy]?\*?|longtable|array|align\*?|matrix)\}')
+_TABLE_END_RE = re.compile(r'\\end\{(?:tabular[xy]?\*?|longtable|array|align\*?|matrix)\}')
 
 
 def validate_latex(source: str) -> ValidationResult:
@@ -37,7 +41,9 @@ def validate_latex(source: str) -> ValidationResult:
 
     # 2. Brace balance
     depth = 0
-    for ch in source:
+    # Comments and escaped characters (\{ \} \% \\) do not open or close groups.
+    grouping = re.sub(r"(?m)%.*$", "", re.sub(r"\\.", "", source))
+    for ch in grouping:
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -49,8 +55,12 @@ def validate_latex(source: str) -> ValidationResult:
         errors.append(f"Unclosed brace: {depth} opening brace(s) never closed")
 
     # 3. Unescaped special characters (scan text lines only)
+    table_depth = 0
     for lineno, line in enumerate(source.splitlines(), 1):
         stripped = line.strip()
+        opened = len(_TABLE_BEGIN_RE.findall(stripped))
+        in_table = table_depth > 0 or opened > 0
+        table_depth = max(0, table_depth + opened - len(_TABLE_END_RE.findall(stripped)))
         if not stripped or _SAFE_LINE_RE.match(stripped):
             continue
         # Remove content inside \href{...}{...} before scanning
@@ -58,7 +68,11 @@ def validate_latex(source: str) -> ValidationResult:
         cleaned = re.sub(r'\\url\{[^}]*\}', '', cleaned)
         # Remove math mode
         cleaned = re.sub(r'\$[^$]*\$', '', cleaned)
-        matches = _SPECIAL_RE.findall(cleaned)
+        # "25% more": LaTeX would drop the rest of the line as a comment.
+        lost_text = re.findall(r'(?<=\d)%(?=\s*\S)', cleaned)
+        # Any other unescaped % starts a comment, which is valid.
+        cleaned = re.sub(r'(?<!\\)%.*$', '', cleaned)
+        matches = [ch for ch in _SPECIAL_RE.findall(cleaned) if not (ch == "&" and in_table)] + lost_text
         if matches:
             errors.append(
                 f"Line {lineno}: possibly unescaped special char(s) {matches!r}: {stripped[:80]}"

@@ -50,14 +50,14 @@ T1_PREAMBLE = r"""\documentclass[letterpaper,10.5pt]{article}
 T1_INSTRUCTIONS = r"""Use the preamble EXACTLY as given. Then write \begin{document}...\end{document}.
 HEADER: \begin{center}{\Large \textbf{NAME}}\\[3pt]\small City, State \;$\cdot$\; Phone \;$\cdot$\; \href{mailto:email}{email} \;$\cdot$\; \href{url}{LinkedIn}\end{center}\vspace{-8pt}
 SUMMARY: \section{Summary}\vspace{2pt}\small{2-3 sentence professional summary paragraph.}\vspace{2pt}
-SKILLS: \section{Skills}\vspace{3pt}\begin{tabular*}{\textwidth}{@{}l@{\hspace{2em}}l@{}}\small\textbf{Category} & \small items\\[2pt]...\end{tabular*}\vspace{2pt}
+SKILLS: \section{Skills}\vspace{3pt}\begin{tabularx}{\textwidth}{@{}l@{\hspace{2em}}>{\raggedright\arraybackslash}X@{}}\small\textbf{Category} & \small items\\[2pt]...\end{tabularx}\vspace{2pt}
 EXPERIENCE: \section{Experience}\resumeSubHeadingListStart then \resumeSubheading{Title}{Date}{Company}{Location} then \resumeItemListStart \resumeItem{bullet} \resumeItemListEnd. End with \resumeSubHeadingListEnd.
 PROJECTS: \section{Projects}\resumeSubHeadingListStart then \resumeProjectHeading{Project Name}{Tech Stack} then \resumeItemListStart \resumeItem{bullet} \resumeItemListEnd for each project. End with \resumeSubHeadingListEnd.
 EDUCATION: \section{Education}\resumeSubHeadingListStart then \resumeSubheading{Institution}{Location}{Degree | CGPA/Grade}{Date} then \resumeSubHeadingListEnd.
 CERTIFICATIONS: \section{Certifications}\vspace{3pt}\small{cert1 \;$\cdot$\; cert2 \;$\cdot$\; cert3}\vspace{2pt}
 ACHIEVEMENTS: \section{Achievements \& Activities}\resumeSubHeadingListStart then \item\small{\textbf{Title:} Description.} for each. End with \resumeSubHeadingListEnd.
 Section order: Summary, Skills, Experience, Projects, Education, Certifications, Achievements. Omit empty sections.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars (\& \% \$ \# \_). Do NOT leave any section empty."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars (\& \% \$ \# \_). Omit a section the resume does not have."""
 
 
 # ============================================================
@@ -94,7 +94,7 @@ EXPERIENCE: for each role: \company{Company Name}{City, State}\par\role{Job Titl
 EDUCATION: \company{University}{City, State}\par Degree \hfill Date.
 KEY ACHIEVEMENTS: use \begin{tabularx}{\textwidth}{X X X} grid with \textbf{\faStar\ Title} or \textbf{\faAward\ Title} in each column, followed by \\[4pt] and a description paragraph. Use icons \faStar, \faAward, \faTrophy, \faCheck etc.
 CERTIFICATIONS: simple list or inline.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars. Do NOT leave any section empty."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars. Omit a section the resume does not have."""
 
 
 # ============================================================
@@ -174,7 +174,7 @@ EXPERIENCE: \resumeSubHeadingListStart then \resumeSubheading{Role}{Location}{Co
 SKILLS: \begin{itemize}[leftmargin=0.05in, label={}]\small{\item{\textbf{Category}{: items}\\}} for each skill category, end with \end{itemize}.
 POSITIONS OF RESPONSIBILITY: \resumeSubHeadingListStart then \resumePOR{Role}{Organization}{Date} then bullets. End with \resumeSubHeadingListEnd.
 ACHIEVEMENTS: same \resumePOR format or \resumeSubHeadingListStart with bullets.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars (\& \% \$ \# \_). Do NOT leave any section empty — expand content where needed. Use \fontfamily{cmr}\selectfont at start of document."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars (\& \% \$ \# \_). Omit a section the resume does not have. Never invent or pad content. Use \fontfamily{cmr}\selectfont at start of document."""
 
 
 # ============================================================
@@ -207,7 +207,7 @@ SOFTWARE (\section*{Software}): pipe-separated inline list of tools/software.
 EDUCATION (\section*{Education}): \textbf{Degree}\par\textit{Institution}\par Year.
 CERTIFICATIONS (\section*{Certifications}): list format.
 PROJECTS, ACHIEVEMENTS: include if present in resume.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars. Do NOT leave any section empty."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars. Omit a section the resume does not have."""
 
 
 # ============================================================
@@ -240,7 +240,7 @@ RIGHT COLUMN — \section*{ACHIEVEMENTS} with icon entries: \faIcon\hspace{8pt}\
 Then \section*{SKILLS} as \begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}} pairs of \textbf{Skill} per cell.
 Then \section*{COURSES} or \section*{CERTIFICATIONS} with \textbf{Name}\par Description, separated by \hrule.
 Then \section*{PASSIONS} or \section*{INTERESTS} with icon entries similar to achievements.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars. Do NOT leave any section empty — expand content where needed."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars. Omit a section the resume does not have. Never invent or pad content."""
 
 
 # ============================================================
@@ -270,7 +270,7 @@ WORK HISTORY: for each role: \jobhead{Title}{MM/YYYY to MM/YYYY or Current}\par 
 SKILLS: two-column layout: \begin{multicols}{2}\begin{itemize}[leftmargin=15pt,itemsep=1pt] ... \end{itemize}\columnbreak\begin{itemize}[leftmargin=15pt,itemsep=1pt] ... \end{itemize}\end{multicols}.
 EDUCATION: \textbf{Degree}\par Institution -- City, State\par Graduated: Month Year.
 CERTIFICATIONS: \textbf{Cert Name}\par Issuing Body, with \vspace{2pt} between entries.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars in content. Do NOT leave any section empty."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars in content. Omit a section the resume does not have."""
 
 
 # ============================================================
@@ -330,7 +330,7 @@ EXPERIENCE: for each role: \jobblock{Title -- Department}{Company Name}{City, Co
 EDUCATION: \textbf{Degree}, then Institution \faMapMarker*\ Location \hfill \faCalendar\ Year.
 CERTIFICATIONS: \begin{itemize}[leftmargin=18pt,itemsep=2pt] bullets.
 ACHIEVEMENTS: \begin{itemize}[leftmargin=18pt,itemsep=2pt] bullets.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars in content. Do NOT leave any section empty."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars in content. Omit a section the resume does not have."""
 
 
 # ============================================================
@@ -368,7 +368,7 @@ Then \hrule, then \sechead{EMPLOYMENT HISTORY} or \sechead{EXPERIENCE}.
 Each job: \jobentry{Title, Company}{Location}{Date range} then \begin{itemize}[leftmargin=*,itemsep=2pt] bullets \end{itemize}.
 Then \sechead{EDUCATION}, \sechead{PROJECTS}, \sechead{CERTIFICATIONS}, \sechead{ACHIEVEMENTS} as relevant.
 Close with \end{minipage}\end{center}\end{document}.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Do NOT leave any section empty — if data is sparse, expand with detail."""
+IMPORTANT: Include ALL sections from the user's resume. Omit a section the resume does not have. Never invent or pad content."""
 
 
 # ============================================================
@@ -431,7 +431,7 @@ CERTIFICATIONS: \textbf{\color{navy}Cert Name, Provider} with \vspace{3pt} betwe
 INTERNSHIPS: \internblock{Role}{Date Range}{Company}{City} then \begin{itemize}[leftmargin=20pt,itemsep=2pt,topsep=2pt] bullets.
 PROJECTS: \textbf{\color{navy}Project Name} then \begin{itemize}[leftmargin=20pt,itemsep=2pt,topsep=2pt] bullets.
 ACTIVITIES: \textbf{\color{navy}Category} then \begin{itemize}[leftmargin=20pt,itemsep=2pt,topsep=2pt] bullets.
-IMPORTANT: Include ALL sections from the user's resume. Add accepted suggestions naturally. Escape special LaTeX chars. Do NOT leave any section empty — designed for freshers, expand projects and skills."""
+IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars. Omit a section the resume does not have. Designed for freshers: list projects and skills first. Never invent or pad content."""
 
 
 # ============================================================

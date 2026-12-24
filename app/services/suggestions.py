@@ -40,6 +40,7 @@ def to_schema(row: ResumeSuggestion) -> Suggestion:
         jd_keywords=[str(k) for k in (row.related_keywords or [])][:20],
         evidence=row.evidence,
         needs_info=row.clarification_question,
+        target=(validation.get("target") if isinstance(validation.get("target"), str) else None),
         validation=SuggestionValidation(
             status=str(validation.get("status") or "verified"),
             flags=list(validation.get("flags") or [])[:20],
@@ -66,6 +67,8 @@ def persist_batch(
         validation = item.validation.model_dump()
         if item.style:
             validation["style"] = item.style
+        if item.target:
+            validation["target"] = item.target
         row = ResumeSuggestion(
             user_id=user.id, resume_id=resume_id, batch_id=batch_id, section=item.section,
             suggestion_type=item.type, category=item.category, original_text=item.original,
@@ -144,6 +147,8 @@ def apply_regeneration(db: Session, row: ResumeSuggestion, result: dict[str, Any
     """Replace a suggestion's text with a regenerated one; its decision resets."""
     validation = dict(result["validation"])
     validation["style"] = result.get("style")
+    if isinstance(row.validation, dict) and row.validation.get("target"):
+        validation["target"] = row.validation["target"]
     row.suggested_text = result["suggestion"]
     row.explanation = result.get("reason") or row.explanation
     row.related_keywords = result.get("jd_keywords") or []

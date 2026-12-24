@@ -53,8 +53,18 @@ _FLAG_MESSAGES = {
     "unsupported_technology": "Mentions a technology that is not in your resume or answers",
     "claim_requires_confirmation": "Makes a claim your resume does not state",
     "meaning_drift": "Wording moves a long way from the original sentence",
+    "placement_unclear": "Choose which job or project this belongs to",
     "needs_user_information": "A stronger version needs a fact only you can supply",
 }
+
+
+# Tools that prove a practice the vocabulary knows under another name.
+_IMPLIED = {"ci/cd": ("github actions", "gitlab ci", "jenkins", "circleci", "azure pipelines")}
+
+
+def _known(skill: str, skills: set[str], source_low: str) -> bool:
+    name = skill.casefold()
+    return name in skills or name in source_low or any(t in source_low for t in _IMPLIED.get(name, ()))
 
 
 def _numbers(text: str) -> set[str]:
@@ -105,7 +115,7 @@ def check_suggestion(
             s for s in extract_skills(suggested, limit=60)
             # A skill is supported if the vocabulary found it, or the literal
             # word appears anywhere in the user's material.
-            if s.casefold() not in source_skills and s.casefold() not in source_low
+            if not _known(s, source_skills, source_low)
         ]
         if extra_tech:
             flags.append({"code": "unsupported_technology", "values": extra_tech[:8]})
@@ -157,10 +167,26 @@ _TEX_HREF = re.compile(r"\\href\{[^{}]*\}\{([^{}]*)\}")
 _TEX_LENGTH = re.compile(r"-?\d+(?:\.\d+)?\s*(?:pt|em|ex|cm|mm|in|bp)\b")
 _TEX_COMMAND = re.compile(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?")
 _TEX_NOISE = re.compile(r"\\[^a-zA-Z]|[{}$&~^]|@\{[^}]*\}")
-_SPLIT_ITEMS = re.compile(r"\s*(?:\\;\s*\$\\cdot\$\s*\\;|\$\\cdot\$|\\\\|\s\|\s|(?<!\\)&)\s*")
+_SPLIT_ITEMS = re.compile(r"\s*(?:\\;\s*\$\\cdot\$\s*\\;|\$\\cdot\$|\\\\|\s\|\s|\\textbar(?:\{\})?|(?<!\\)&)\s*")
+
+
+# List and table set-up ("\\begin{itemize}[leftmargin=15pt]") is layout, not content.
+_TEX_ENV = re.compile(r"\\(?:begin|end)\{[^{}]*\}(?:\[[^\]]*\])?")
+_NUMERIC_MONTH = re.compile(r"\b(0?[1-9]|1[0-2])/((?:19|20)\d{2})\b")
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def _named_months(text: str, source_low: str) -> str:
+    """"06/2025" -> "jun 2025" when the source names that month, so a reformatted date is not a new number."""
+    def name(match: re.Match[str]) -> str:
+        month = _MONTHS[int(match.group(1)) - 1]
+        return f"{month} {match.group(2)}" if re.search(rf"\b{month}", source_low) else match.group(0)
+
+    return _NUMERIC_MONTH.sub(name, text)
 
 
 def _tex_plain(line: str) -> str:
+    line = _TEX_ENV.sub(" ", line)
     line = _TEX_COMMENT.sub("", line)
     line = _TEX_HREF.sub(r"\1", line)
     line = _TEX_LENGTH.sub(" ", line)
@@ -197,11 +223,11 @@ def unsupported_resume_content(latex: str, source_text: str, *, limit: int = 12)
             if not text or text.casefold() in seen:
                 continue
             reasons = []
-            extra_numbers = sorted(_numbers(text) - source_numbers)
+            extra_numbers = sorted(_numbers(_named_months(text, source_low)) - source_numbers)
             if extra_numbers:
                 reasons.append("number " + ", ".join(extra_numbers[:3]))
             extra_tech = [s for s in extract_skills(text, limit=30)
-                          if s.casefold() not in source_skills and s.casefold() not in source_low]
+                          if not _known(s, source_skills, source_low)]
             if extra_tech:
                 reasons.append("technology " + ", ".join(extra_tech[:3]))
             if len(words) >= 3:

@@ -314,6 +314,28 @@ def _open_session() -> Optional[Session]:
         return None
 
 
+_SEED_NOTE = "Seeded from "
+
+
+def _is_outdated_seed(session: Session, version: AIPromptVersion) -> bool:
+    """True for an untouched copy of an older built-in prompt.
+
+    The registry stores the built-in prompts as version 1, so a release that
+    improves them would otherwise never reach production. Versions written by
+    an administrator are never outdated, and neither is an old seed that an
+    administrator went back to after the new one was added.
+    """
+    note = version.change_note or ""
+    if not note.startswith(_SEED_NOTE) or note == f"{_SEED_NOTE}{BUILTIN_LABEL}.":
+        return False
+    return session.scalar(
+        select(AIPromptVersion.id).where(
+            AIPromptVersion.template_id == version.template_id,
+            AIPromptVersion.change_note == f"{_SEED_NOTE}{BUILTIN_LABEL}.",
+        ).limit(1)
+    ) is None
+
+
 def get_active_prompt(workflow_key: str, db: Optional[Session] = None) -> ResolvedPrompt:
     """Resolve the prompt a workflow must use right now."""
     spec = get_workflow(workflow_key)
@@ -333,7 +355,7 @@ def get_active_prompt(workflow_key: str, db: Optional[Session] = None) -> Resolv
                 .join(AIPromptAssignment, AIPromptAssignment.active_version_id == AIPromptVersion.id)
                 .where(AIPromptAssignment.workflow_key == workflow_key)
             )
-            if version is not None:
+            if version is not None and not _is_outdated_seed(session, version):
                 resolved = _from_version(spec, version)
         except Exception as exc:
             # Registry unreachable (outage, or migration 0010 not applied yet):
@@ -383,10 +405,29 @@ def _audit(db: Session, admin_uid: str, admin_email: Optional[str], action: str,
 def sync_registry(db: Session, actor: str = "system") -> dict[str, int]:
     """Make sure every code-defined workflow has a template, a v1 and an assignment.
 
-    Idempotent. Existing admin-authored versions and assignments are never
-    modified; only missing rows are created (from the built-in prompts).
+    Idempotent. Admin-authored versions are never modified or replaced. An
+    active version that is an untouched copy of an older built-in prompt is
+    archived and succeeded by a copy of the current one.
     """
     created = {"templates": 0, "versions": 0, "assignments": 0}
+
+    def seed(template: AIPromptTemplate, spec: WorkflowSpec, number: int) -> AIPromptVersion:
+        version = AIPromptVersion(
+            template_id=template.id, version_number=number,
+            system_prompt=spec.system_prompt, user_prompt_template=spec.user_prompt_template,
+            model_config_json=clean_model_config(None, spec),
+            variables_schema=[
+                {"name": name, "required": name in spec.required, "max_chars": cap}
+                for name, cap in spec.variables.items()
+            ],
+            output_schema=spec.output_schema, status="active",
+            change_note=f"{_SEED_NOTE}{BUILTIN_LABEL}.", created_by=actor, updated_by=actor,
+        )
+        db.add(version)
+        db.flush()
+        created["versions"] += 1
+        return version
+
     for spec in list_workflows():
         template = db.scalar(select(AIPromptTemplate).where(AIPromptTemplate.workflow_key == spec.key))
         if template is None:
@@ -394,24 +435,11 @@ def sync_registry(db: Session, actor: str = "system") -> dict[str, int]:
             db.add(template)
             db.flush()
             created["templates"] += 1
-        has_version = db.scalar(
-            select(func.count()).select_from(AIPromptVersion).where(AIPromptVersion.template_id == template.id)
+        latest = db.scalar(
+            select(func.max(AIPromptVersion.version_number)).where(AIPromptVersion.template_id == template.id)
         )
-        if not has_version:
-            version = AIPromptVersion(
-                template_id=template.id, version_number=1,
-                system_prompt=spec.system_prompt, user_prompt_template=spec.user_prompt_template,
-                model_config_json=clean_model_config(None, spec),
-                variables_schema=[
-                    {"name": name, "required": name in spec.required, "max_chars": cap}
-                    for name, cap in spec.variables.items()
-                ],
-                output_schema=spec.output_schema, status="active",
-                change_note=f"Seeded from {BUILTIN_LABEL}.", created_by=actor, updated_by=actor,
-            )
-            db.add(version)
-            db.flush()
-            created["versions"] += 1
+        if not latest:
+            seed(template, spec, 1)
         assignment = db.scalar(
             select(AIPromptAssignment).where(AIPromptAssignment.workflow_key == spec.key)
         )
@@ -426,6 +454,13 @@ def sync_registry(db: Session, actor: str = "system") -> dict[str, int]:
             )
             db.add(AIPromptAssignment(workflow_key=spec.key, active_version_id=active.id, updated_by=actor))
             created["assignments"] += 1
+        else:
+            current = db.get(AIPromptVersion, assignment.active_version_id)
+            if current is not None and _is_outdated_seed(db, current):
+                current.status = "archived"
+                assignment.previous_version_id = current.id
+                assignment.active_version_id = seed(template, spec, (latest or 0) + 1).id
+                assignment.updated_by = actor
     db.commit()
     if any(created.values()):
         invalidate_cache()

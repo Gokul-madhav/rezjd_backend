@@ -50,6 +50,12 @@ SUGGESTIONS_JSON = {"suggestions": [
 ]}
 
 
+def typeset(text: str) -> str:
+    """A faithful draft: every line of the resume, as LaTeX items."""
+    lines = [line.strip("•- ").replace("&", "\\&").replace("%", "\\%") for line in text.splitlines() if line.strip()]
+    return "\\begin{document}\n" + "\n".join(f"\\item {line}" for line in lines) + "\n\\end{document}"
+
+
 class FakeModel:
     """Records every model call and answers by workflow."""
 
@@ -92,7 +98,7 @@ def fake_model():
     model = FakeModel({
         "resume_analysis": ANALYSIS_JSON, "question_generation": QUESTIONS_JSON,
         "resume_suggestions": SUGGESTIONS_JSON,
-        "latex_generation": "\\begin{document}Hello\\end{document}",
+        "latex_generation": typeset(RESUME),
         "sentence_rewrite": {"suggestion": "Built a machine learning model that detects diseases from medical images.",
                              "reason": "Clearer.", "jd_keywords": [], "needs_info": None},
     })
@@ -224,12 +230,12 @@ def test_cost_estimate_uses_price_table_and_unknown_models_are_unpriced():
 def test_run_task_records_usage_and_cost(db_session, fake_model):
     result = run_task("question_generation", {"gaps": "[1] x", "max_questions": 5},
                       ctx=AIContext(uid="user-1", workflow_id="flow_0001"))
-    assert result.model == "gpt-4o-mini" and result.data["questions"]
+    assert result.model == "gpt-4.1-mini" and result.data["questions"]
     row = db_session.scalar(select(AIUsageLog))
     assert (row.task_type, row.model, row.firebase_uid, row.workflow_id) == (
-        "question_generation", "gpt-4o-mini", "user-1", "flow_0001")
+        "question_generation", "gpt-4.1-mini", "user-1", "flow_0001")
     assert (row.input_tokens, row.output_tokens, row.success, row.cache_hit) == (1000, 200, True, False)
-    assert row.estimated_cost_usd == Decimal("0.000270") and row.prompt_version_label == BUILTIN_LABEL
+    assert row.estimated_cost_usd == Decimal("0.000720") and row.prompt_version_label == BUILTIN_LABEL
 
 
 def test_cache_hit_skips_the_model_and_is_user_scoped(db_session, fake_model):
@@ -265,10 +271,10 @@ def test_fallback_model_is_used_after_primary_failure(db_session):
 
 
 def test_invalid_output_gets_one_reask_then_fails_and_is_logged(db_session):
-    model = FakeModel({"question_generation": {"wrong": True}})
+    model = FakeModel({"resume_analysis": {"wrong": True}})
     engine.set_transport_for_tests(model)
     with pytest.raises(AITaskError):
-        run_task("question_generation", {"gaps": "[1] x", "max_questions": 5}, ctx=AIContext(uid="u"))
+        run_task("resume_analysis", {"resume_text": RESUME, "job_description": JD}, ctx=AIContext(uid="u"))
     assert len(model.calls) == 2  # bounded: one re-ask, never a loop
     row = db_session.scalar(select(AIUsageLog))
     assert row.success is False and row.error_class == "invalid_output" and row.attempts == 2
@@ -381,7 +387,7 @@ def test_full_flow_call_count_and_models(db_session, fake_model):
     assert questions.details[1].optional is True and questions.details[0].why
     suggestions = gpt_service.generate_suggestions(
         RESUME, JD, [QAPair(question=questions.questions[0], answer="No, I have not used it.")], ctx)
-    accepted = [s.model_copy(update={"status": "accepted"}) for s in suggestions.suggestions[:1]]
+    accepted = [s.model_copy(update={"status": "accepted"}) for s in suggestions.suggestions if s.type == "rewrite"][:1]
     latex = gpt_service.generate_latex_resume(RESUME, accepted, "professional", None, ctx)
     scores = gpt_service.calculate_updated_scores(RESUME, JD, accepted, analysis.breakdown, ctx)
 
@@ -389,7 +395,7 @@ def test_full_flow_call_count_and_models(db_session, fake_model):
     # Deterministic pre-check skipped the classifier; rescoring made no call.
     assert [w for w, _ in fake_model.calls] == [
         "resume_analysis", "question_generation", "resume_suggestions", "latex_generation"]
-    assert [m for _, m in fake_model.calls] == ["gpt-4o-mini", "gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1-mini"]
+    assert [m for _, m in fake_model.calls] == ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1-mini", "gpt-4.1-mini"]
     assert {r.workflow_id for r in db_session.scalars(select(AIUsageLog))} == {"flow_full_01"}
 
 
@@ -694,4 +700,7 @@ def test_generation_makes_one_corrective_retry_when_content_is_invented(db_sessi
     latex = gpt_service.generate_latex_resume(RESUME, [], "professional", None, AIContext(uid="u1"))
     assert len(prompts_seen) == 2 and "CORRECTION REQUIRED" in prompts_seen[1]
     assert "Robotics Olympiad" in prompts_seen[1] and "Robotics Olympiad" not in latex
-    assert gpt_service.resume_integrity_warnings(latex, RESUME, []) == []
+    warnings = gpt_service.resume_integrity_warnings(latex, RESUME, [])
+    # Nothing invented is left; what this short draft omits is reported.
+    assert warnings and all(w.startswith("Left out of this version") for w in warnings)
+    assert gpt_service.resume_integrity_warnings(typeset(RESUME), RESUME, []) == []

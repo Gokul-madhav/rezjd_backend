@@ -69,6 +69,8 @@ class QuestionsRequest(BaseModel):
 class QuestionDetail(BaseModel):
     question: str = Field(..., max_length=1_000)
     why: str = Field(default="", max_length=600)
+    # Heading of the job or project the question is about, when it is about one.
+    about: Optional[str] = Field(default=None, max_length=300)
     optional: bool = False
 
 
@@ -116,6 +118,9 @@ class Suggestion(BaseModel):
     jd_keywords: List[str] = Field(default_factory=list, max_length=20)
     evidence: Optional[str] = Field(default=None, max_length=2_000)
     needs_info: Optional[str] = Field(default=None, max_length=1_000)
+    # Heading of the job or project an addition goes under (or the skills
+    # category), copied from the resume. Null when it applies to a whole section.
+    target: Optional[str] = Field(default=None, max_length=300)
     validation: SuggestionValidation = Field(default_factory=SuggestionValidation)
     status: Literal["pending", "accepted", "rejected", "edited", "needs_clarification"] = "pending"
     edited_text: Optional[str] = Field(default=None, max_length=8_000)
@@ -123,6 +128,8 @@ class Suggestion(BaseModel):
 
 class SuggestionsResponse(BaseModel):
     suggestions: List[Suggestion] = Field(..., max_length=50)
+    # Job and project headings found in the resume, for choosing a target.
+    targets: List[str] = Field(default_factory=list, max_length=60)
     # Identifies this set for the approval endpoints; null when suggestions
     # could not be stored (database not configured).
     batch_id: Optional[str] = None
