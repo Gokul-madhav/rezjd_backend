@@ -354,3 +354,71 @@ def test_billing_state_is_server_authoritative(client, auth_as):
     state = client.get("/billing/state").json()
     assert state["credits"] == 7
     assert state["subscription_active"] is True
+
+
+# ---------------------------------------------------------------------------
+# Analyses cut off by a crash or restart
+# ---------------------------------------------------------------------------
+def _abandon(store, operation_id):
+    old = int(time.time() * 1000) - (config.OPERATION_LEASE_SECONDS + 5) * 1000
+    store.db.update(f"users/u1/operations/{operation_id}", {"started_at": old, "updated_at": old})
+
+
+def test_crashed_analysis_is_refunded_once_when_the_balance_is_read():
+    store = make_store()
+    store.db.set("users/u1", {"credits": 1})
+    store.begin_operation("u1", "op_crash_0001")
+    assert store.get_user_state("u1")["credits"] == 0      # may still be running
+    _abandon(store, "op_crash_0001")
+    assert store.get_user_state("u1")["credits"] == 1
+    assert store.get_user_state("u1")["credits"] == 1
+    assert store.db.get("users/u1/operations/op_crash_0001/reason") == "interrupted"
+    store.complete_operation("u1", "op_crash_0001", {})     # too late to count
+    store.reverse_operation("u1", "op_crash_0001")
+    assert store.get_user_state("u1")["credits"] == 1
+
+
+def test_crashed_analysis_credit_pays_for_a_new_analysis():
+    store = make_store()
+    store.db.set("users/u1", {"credits": 1})
+    store.begin_operation("u1", "op_crash_0002")
+    _abandon(store, "op_crash_0002")
+    assert store.begin_operation("u1", "op_crash_0003").source == "credits"
+    assert store.db.get("users/u1/credits") == 0
+
+
+def test_crashed_analysis_on_a_plan_gives_the_resume_back():
+    store = make_store()
+    now = int(time.time() * 1000)
+    store.db.set("users/u1", {"subscription": {
+        "planId": "weekly", "purchasedAt": now, "expiresAt": now + 86_400_000, "resumesLeft": 1, "resumeLimit": 20}})
+    store.begin_operation("u1", "op_crash_0004")
+    _abandon(store, "op_crash_0004")
+    assert store.get_user_state("u1")["subscription"]["resumesLeft"] == 1
+
+
+def test_analysis_stopped_by_a_shutdown_is_refunded_at_once(monkeypatch):
+    import asyncio
+    import threading
+
+    from app.auth import AuthUser
+    from app.models import AnalyzeRequest
+    from app.routers import analyze as route
+
+    store = make_store()
+    store.db.set("users/u1", {"credits": 1})
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(route, "analyze_resume_jd", lambda *a: (started.set(), release.wait(5)))
+
+    async def run():
+        task = asyncio.create_task(route.analyze(
+            AnalyzeRequest(resume_text=RESUME, jd_text=JD, operation_id="op_crash_0005"),
+            AuthUser(uid="u1", email="a@example.com", admin=False, email_verified=True), store))
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+
+    asyncio.run(run())
+    assert store.db.get("users/u1/credits") == 1

@@ -96,6 +96,20 @@ def test_founding_closed_after_launch_except_member_renewals(client, auth_as, db
     assert client.post("/payment/create-order", json={"product_id": "founding_pro"}).status_code == 403
 
 
+def test_billing_state_says_until_when_a_member_can_renew(client, auth_as):
+    import time
+
+    now, day = int(time.time() * 1000), 86_400_000
+    seed_user("member", founding={"since": now - 10 * day})
+    seed_user("old-member", founding={"since": now - 400 * day})
+    seed_user("other")
+    until = {}
+    for uid in ("member", "old-member", "other"):
+        auth_as(uid)
+        until[uid] = client.get("/billing/state").json()["founding_price_until"]
+    assert until == {"member": now - 10 * day + config.FOUNDING_RENEWAL_DAYS * day, "old-member": None, "other": None}
+
+
 def test_founding_payment_grants_plan_membership_and_marks_waitlist(client, auth_as, db, monkeypatch):
     auth_as("user-1", email="Buyer@Gmail.com")
     seed_user("user-1", credits=0)

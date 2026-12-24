@@ -161,6 +161,12 @@ class FreeCreditResult:
     credits: int
 
 
+def founding_price_until(since: Any) -> Optional[int]:
+    """When a member's founding price lock ends (ms), counted from their first founding payment."""
+    since = _as_int(since, 0)
+    return since + config.FOUNDING_RENEWAL_DAYS * 86_400_000 if since else None
+
+
 def _refund_locked(
     user: dict[str, Any], operation: dict[str, Any], now: int
 ) -> dict[str, Any]:
@@ -182,6 +188,28 @@ def _refund_locked(
     return user
 
 
+def _is_stale(operation: Any, now: int) -> bool:
+    """Still "processing" long after any analysis could be: the server died mid-way."""
+    return (
+        isinstance(operation, dict)
+        and operation.get("status") == "processing"
+        and now - _as_int(operation.get("started_at"), 0) >= config.OPERATION_LEASE_SECONDS * 1000
+    )
+
+
+def _refund_stale_locked(user: dict[str, Any], now: int) -> dict[str, Any]:
+    """Refund every abandoned operation once.  Caller holds the user transaction."""
+    operations = _as_dict(user.get("operations"))
+    for key, operation in operations.items():
+        if _is_stale(operation, now):
+            user = _refund_locked(user, operation, now)
+            operations[key] = {
+                **operation, "status": "reversed", "reversed_at": now, "updated_at": now, "reason": "interrupted",
+            }
+            user["operations"] = operations
+    return user
+
+
 class AppStore:
     def __init__(self, db: Optional[Database] = None) -> None:
         self._db = db
@@ -196,12 +224,21 @@ class AppStore:
     # User balance / display state
     # ------------------------------------------------------------------
     def get_user_state(self, uid: str) -> dict[str, Any]:
+        now = _now_ms()
         user = _as_dict(self.db.get(_user_path(uid)))
-        subscription = _arrange_plans(_load_plans(user.get("subscription")), _now_ms())
+        if any(_is_stale(op, now) for op in _as_dict(user.get("operations")).values()):
+            # A crash or restart left a charge behind: give it back.
+            user = _as_dict(self.db.transaction(
+                _user_path(uid), lambda current: _refund_stale_locked(_as_dict(current), now)
+            ))
+        subscription = _arrange_plans(_load_plans(user.get("subscription")), now)
+        price_until = founding_price_until(_as_dict(user.get("founding")).get("since"))
         return {
             "credits": _as_int(user.get("credits"), 0),
             "subscription": subscription,
             "subscription_active": subscription_is_active(subscription),
+            # Set while this founding member can still pay the founding price.
+            "founding_price_until": price_until if price_until and price_until >= now else None,
         }
 
     # ------------------------------------------------------------------
@@ -285,11 +322,11 @@ class AppStore:
             raise ValueError("cost must be >= 0")
 
         now = _now_ms()
-        lease_ms = config.OPERATION_LEASE_SECONDS * 1000
         outcome: dict[str, Any] = {}
 
         def mutate(current: Any) -> Any:
-            user = _as_dict(current)
+            # Abandoned operations are refunded first, so this one can use that credit.
+            user = _refund_stale_locked(_as_dict(current), now)
             operations = _as_dict(user.get("operations"))
             existing = operations.get(operation_id)
 
@@ -301,14 +338,9 @@ class AppStore:
                                    result=existing.get("result"))
                     return user
                 if status == "processing":
-                    started = _as_int(existing.get("started_at"), 0)
-                    if now - started < lease_ms:
-                        outcome.update(status="in_flight", source=existing.get("source", "none"),
-                                       charged=_as_int(existing.get("charged"), 0))
-                        return user
-                    # Stale lease: refund, then charge again below.
-                    user = _refund_locked(user, existing, now)
-                    operations = _as_dict(user.get("operations"))
+                    outcome.update(status="in_flight", source=existing.get("source", "none"),
+                                   charged=_as_int(existing.get("charged"), 0))
+                    return user
                 elif status in {"reversed", "rejected"}:
                     # A retry after a refund is a new charge.
                     pass

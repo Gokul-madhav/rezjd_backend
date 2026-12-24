@@ -94,6 +94,13 @@ async def analyze(
             payload.is_rezjd_generated,
             ctx,
         )
+    except asyncio.CancelledError:
+        # The server is shutting down. A hard crash never gets here; the store
+        # refunds those once the operation lease runs out.
+        await asyncio.shield(asyncio.to_thread(
+            store.reverse_operation, user.uid, operation.operation_id, "interrupted"
+        ))
+        raise
     except HTTPException:
         await asyncio.to_thread(
             store.reverse_operation, user.uid, operation.operation_id, "validation_failed"

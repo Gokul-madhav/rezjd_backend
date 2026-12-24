@@ -15,7 +15,7 @@ from app.rate_limit import user_rate_limit
 from app.services import payments
 from app.services.fulfilment import fulfil_order
 from app.services.payment_catalog import resolve_product
-from app.services.store import AppStore, OrderNotFound
+from app.services.store import AppStore, OrderNotFound, founding_price_until
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +86,8 @@ async def create_order(
     if product.founding and not config.FOUNDING_SALES_OPEN:
         # After launch, founding prices are renewals for existing members only.
         since = await asyncio.to_thread(store.founding_since, user.uid)
-        window_ms = config.FOUNDING_RENEWAL_DAYS * 86_400_000
-        if not since or time.time() * 1000 - since > window_ms:
+        until = founding_price_until(since)
+        if until is None or time.time() * 1000 > until:
             raise HTTPException(
                 status_code=403,
                 detail="Founding plans are closed. See the current plans instead.",

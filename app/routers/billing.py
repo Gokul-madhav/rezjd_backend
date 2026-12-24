@@ -25,6 +25,7 @@ class BillingStateResponse(BaseModel):
     credits: int
     subscription: dict | None = None
     subscription_active: bool
+    founding_price_until: int | None = None
 
 
 class FreeCreditResponse(BaseModel):
