@@ -103,12 +103,14 @@
     "APP_ENV": "development",
     "DEBUG": "true",
     "ALLOWED_ORIGINS": "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,https://rezjd.in,https://www.rezjd.in,https://app.rezjd.in",
-    "CAREER_BROWSER_RENDERING": "true"
+    "CAREER_BROWSER_RENDERING": "true",
+    "CAREER_FEATURES": "true"
   },
   "production": {
     "APP_ENV": "production",
     "DEBUG": "false",
     "ALLOWED_ORIGINS": "https://rezjd.in,https://www.rezjd.in,https://app.rezjd.in",
-    "CAREER_BROWSER_RENDERING": "false"
+    "CAREER_BROWSER_RENDERING": "false",
+    "CAREER_FEATURES": "false"
   }
 }

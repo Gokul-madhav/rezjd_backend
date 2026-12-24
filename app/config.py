@@ -218,6 +218,9 @@ ROAST_DAILY_TOTAL = _env_int("ROAST_DAILY_TOTAL", 500, minimum=0)
 # Buddy, the signed-in assistant: free for users, so its cost is bounded per
 # user and for the whole site per day (UTC). 0 switches it off.
 ASSISTANT_DAILY_PER_USER = _env_int("ASSISTANT_DAILY_PER_USER", 60, minimum=0)
+# False while Jobs and Career Workspace are "coming soon" on the website (its own
+# switch is VITE_CAREER_FEATURES): Buddy then has no tools for either.
+CAREER_FEATURES = _env_bool("CAREER_FEATURES", True)
 ASSISTANT_DAILY_TOTAL = _env_int("ASSISTANT_DAILY_TOTAL", 3000, minimum=0)
 
 # ---------------------------------------------------------------------------

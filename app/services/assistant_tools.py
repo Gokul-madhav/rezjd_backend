@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import config
 from app.auth import AuthUser
 from app.db.job_models import EMPLOYMENT_TYPES, SavedJob
 from app.db.models import Education, Experience, Project, Resume, User, UserSkill
@@ -581,7 +582,29 @@ TOOLS: dict[str, Tool] = {
 }
 
 
+# What Buddy keeps while Jobs and Career Workspace are closed.
+_OPEN_TOOLS = ("list_resumes", "get_credits_and_plans", "suggest_page")
+_OPEN_PAGES = ("dashboard", "resume_studio", "plans_and_credits", "resume_roast")
+_CLOSED_SUGGEST = Tool(
+    "Show the user a button that opens a page. Use 'resume' with resume_id to start a new version of a saved resume.",
+    _params({"page": {"type": "string", "enum": [*_OPEN_PAGES, "resume"]}, "resume_id": _STR}, "page"),
+    read=lambda t, args: _suggest_open_page(t, args),
+)
+
+
+def _suggest_open_page(t: Turn, args: dict) -> Any:
+    if args.get("page") not in (*_OPEN_PAGES, "resume"):
+        raise ToolError("This page is coming soon and cannot be opened yet.")
+    return _suggest_page(t, args)
+
+
+def available_tools() -> dict[str, Tool]:
+    if config.CAREER_FEATURES:
+        return TOOLS
+    return {name: TOOLS[name] for name in _OPEN_TOOLS} | {"suggest_page": _CLOSED_SUGGEST}
+
+
 def tool_specs() -> list[dict]:
     return [{"type": "function",
              "function": {"name": name, "description": tool.description, "parameters": tool.parameters}}
-            for name, tool in TOOLS.items()]
+            for name, tool in available_tools().items()]

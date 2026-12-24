@@ -103,6 +103,18 @@ def test_no_tool_reaches_payments_credits_or_admin():
         assert not fields & {"user_id", "uid", "credits", "amount", "display_order"}, spec["function"]["name"]
 
 
+def test_jobs_and_workspace_are_out_of_reach_while_coming_soon(api, model, monkeypatch):
+    monkeypatch.setattr("app.config.CAREER_FEATURES", False)
+    names = {s["function"]["name"] for s in assistant_tools.tool_specs()}
+    assert names == {"list_resumes", "get_credits_and_plans", "suggest_page"}
+    seed_user("user-1", credits=2)
+    reply = ask(api, [("search_jobs", {"query": "python"}), ("update_profile", {"full_name": "X"}),
+                      ("suggest_page", {"page": "search_jobs"}), ("suggest_page", {"page": "job", "job_id": "x"})],
+                "Jobs are coming soon.", model=model)
+    assert reply["actions"] == [] and reply["links"] == []
+    assert len(model.results()) == 4 and all("error" in r for r in model.results())
+
+
 def test_made_up_tools_do_nothing(api, model, db):
     seed_user("user-1", credits=2)
     before = db.get("users/user-1/credits")
