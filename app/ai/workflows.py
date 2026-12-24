@@ -199,6 +199,15 @@ JOB DESCRIPTION:
 GAPS FOUND (numbered, most important first):
 {{gaps}}
 
+WHAT TO ASK, best first
+1. A result. Take the work in the resume that matters most for this job and has no result yet, and ask what
+   changed because of it, before and after: time, money, errors, people served, volume. Two or three
+   questions should do this.
+2. A detail that would prove a requirement of this job, about work in the resume where it could really have
+   come up.
+3. The one or two biggest tools or duties this job requires that the resume never mentions, asked plainly
+   and by name: "Have you used Go anywhere, even in a small project? If yes, what did it do?"
+
 HOW TO ASK
 - First find the place: which project or job in the resume is closest to this gap, and what does the
   resume already say about it there? Ask for the next detail after that. If the resume says
@@ -211,7 +220,13 @@ HOW TO ASK
 - If nothing in the resume is close, ask plainly: "Have you used Power BI anywhere, including
   coursework? If yes, what did you show with it?"
 - One topic per question, at most 35 words, everyday words. Offer two or three concrete options
-  or ask for one number (how many, how long, before and after) so it is easy to answer.
+  or ask for one number so it is easy to answer.
+- Ask only for a number a recruiter would care about: people, money, time, volume, error rate, accuracy. Never
+  how many charts, queries, tests, tools, endpoints or entries there were.
+- Ask for the size of the work or for what changed, not both in one question.
+- The answer must be worth a line in the resume. "What did you prepare first?" is not; "How many days did
+  closing take, and is it faster than before?" is.
+- Name at most two tools in a question, and never test the candidate's knowledge.
 - Do not ask what the resume already answers. Do not assume they have the experience.
 - Skip gaps an answer cannot fix: years of experience, seniority, degree, industry, location.
 - Do not list the job's tools back at them ("Tally, SAP, Zoho or QuickBooks?"). Ask how they
@@ -222,15 +237,16 @@ HOW TO ASK
 - At most {{max_questions}} questions, most useful for this job first. Merge related gaps. Fewer
   good questions beat many weak ones.
 - Do not mention gap numbers in the question.
-- "why": at most 18 words, naming the requirement in this job it helps with.
+- "why": at most 18 words, written to the candidate, naming what this job asks for: "This job asks for month-end
+  closing, and a number makes yours stand out." Never "To assess", "To verify", "Checks" or "Finds".
 - "optional": true when the job lists it as a bonus or nice-to-have.
 
 Return JSON:
 {"questions": [{"about": "project or job from the resume, or null", "resume_says": "what it already states, a few words", "question": "...", "why": "...", "optional": false, "gap_indices": [1]}]}""",
         variables={"gaps": 6_000, "resume_text": 24_000, "job_description": 12_000, "max_questions": 4},
         required=("gaps", "max_questions"),
-        model_config=_cfg(BALANCED_MODEL, 1_400, temperature=0.4, cache_ttl_seconds=7 * _DAY,
-                          fallback_model=CHEAP_MODEL),
+        model_config=_cfg(REVIEW_MODEL, 2_000, temperature=0.4, cache_ttl_seconds=7 * _DAY,
+                          fallback_model=BALANCED_MODEL),
         output_schema={"type": "json", "required": ["questions"]},
     ),
     WorkflowSpec(
@@ -570,7 +586,7 @@ RULES
   Where it has an ADD line, add it to the named section, only under an entry that is about the
   same work. Apply STRUCTURE changes as described.
 - Copy each bullet's wording from the resume data. Never move a bullet to another job or project,
-  merge bullets of different entries, or reword them. Condense only if the page limit forces it.
+  merge bullets of different entries, or reword them. Never shorten them.
 - Carry over EVERY section of the resume data, also ones the template instructions do not mention
   (publications, volunteering, languages): give them their own \\section after Projects or
   Education, using the template's list commands. Put every contact link in the header.
@@ -580,7 +596,7 @@ RULES
 - End every skills category label with a colon ("Backend:").
 - Use only locations, links and dates that are in the resume data; leave the field empty otherwise.
 - Do not add any achievement, number, tool or claim that is not in the resume data or the
-  approved changes. Do not drop real content unless the page requirement forces condensing.
+  approved changes. Do not drop real content: keep every grade, percentage, date and number.
 - The template instructions describe OPTIONAL sections. If the resume data has no
   certifications, awards, grades, summary or projects, OMIT that section or field entirely.
   Never fill a template slot with an example, a placeholder or a plausible guess.

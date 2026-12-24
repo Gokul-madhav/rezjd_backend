@@ -148,6 +148,16 @@ def resolve_entry(target: Optional[str], entries: Iterable[Entry]) -> Optional[E
     return scored[0][2]
 
 
+def entry_named_in(text: str, entries: Iterable[Entry]) -> Optional[Entry]:
+    """The one entry whose own name ("BrightCart", "Vakta") appears in ``text``."""
+    said = set(re.findall(r"\b[A-Z][\w.&-]+", text or ""))
+    entries = list(entries)
+    names = [set(re.findall(r"\b[A-Z][\w.&-]+", e.title)) for e in entries]
+    hits = [i for i, own in enumerate(names)
+            if said & (own - set().union(*(n for j, n in enumerate(names) if j != i), set()))]
+    return entries[hits[0]] if len(hits) == 1 else None
+
+
 _AND_VERB = re.compile(r"(?:,|;)?\s(?:and|while|then)\s+(?:also\s+)?[a-z]+(?:ed|ilt|ran|set|cut|ade|rote|ought)\b")
 
 

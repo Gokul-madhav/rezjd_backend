@@ -192,6 +192,30 @@ def is_padding(suggested: str, source: str) -> bool:
     return len(new) >= 2 and len(new) >= 0.25 * len(words)
 
 
+_WEAK_QUESTION = re.compile(
+    r"^(?:can|could) you (?:please )?(?:describe|explain|discuss|elaborate|tell)|^(?:please )?(?:describe|explain|elaborate)\b"
+    r"|what experience do you have|describe your experience"
+    # Counts no recruiter reads.
+    r"|how many (?:\w+ ){0,2}(?:charts?|visuals?|dashboards?|quer(?:y|ies)|joins?|endpoints?|topics|entries|formulas?|topics or queues)\b", re.I)
+
+
+def weak_question(text: str) -> bool:
+    """An essay prompt, a count nobody needs, or the job's tool list read back."""
+    named = re.findall(r"(?<!^)(?<![.?!] )\b[A-Z][\w+#.-]*", text)
+    listed = max((len(run.split(",")) for run in re.findall(r"(?:\b[A-Z][\w+#./-]*(?: [A-Z]\w*)?, (?:or |and )?){2,}[A-Z]\w*", text)), default=0)
+    return bool(_WEAK_QUESTION.search(text)) or listed > 3 or len(named) > 8 or len(text.split()) > 45
+
+
+def plain_question(text: str) -> str:
+    """No notes to the form in the question itself."""
+    return re.sub(r"\s*\((?:optional|if any)\)\s*$|\s*Pick (?:the )?one[^.?!]*[.?!]\s*$", "", re.sub(r"\s*—\s*", ": ", text), flags=re.I).strip()
+
+
+def same_question(a: str, b: str) -> bool:
+    first, second = _stems(a), _stems(b)
+    return len(first & second) >= 0.7 * max(1, min(len(first), len(second)))
+
+
 def is_skill_list(text: str) -> bool:
     """"Redis Streams, Grafana": names only, so it belongs in the skills section."""
     parts = [p.strip() for p in (text or "").split(",")]

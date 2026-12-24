@@ -231,12 +231,12 @@ def test_cost_estimate_uses_price_table_and_unknown_models_are_unpriced():
 def test_run_task_records_usage_and_cost(db_session, fake_model):
     result = run_task("question_generation", {"gaps": "[1] x", "max_questions": 5},
                       ctx=AIContext(uid="user-1", workflow_id="flow_0001"))
-    assert result.model == "gpt-4.1-mini" and result.data["questions"]
+    assert result.model == "gpt-5.4-mini" and result.data["questions"]
     row = db_session.scalar(select(AIUsageLog))
     assert (row.task_type, row.model, row.firebase_uid, row.workflow_id) == (
-        "question_generation", "gpt-4.1-mini", "user-1", "flow_0001")
+        "question_generation", "gpt-5.4-mini", "user-1", "flow_0001")
     assert (row.input_tokens, row.output_tokens, row.success, row.cache_hit) == (1000, 200, True, False)
-    assert row.estimated_cost_usd == Decimal("0.000720") and row.prompt_version_label == BUILTIN_LABEL
+    assert row.estimated_cost_usd == Decimal("0.001650") and row.prompt_version_label == BUILTIN_LABEL
 
 
 def test_cache_hit_skips_the_model_and_is_user_scoped(db_session, fake_model):
@@ -396,7 +396,7 @@ def test_full_flow_call_count_and_models(db_session, fake_model):
     # Deterministic pre-check skipped the classifier; rescoring made no call.
     assert [w for w, _ in fake_model.calls] == [
         "resume_analysis", "question_generation", "resume_suggestions", "resume_review", "latex_generation"]
-    assert [m for _, m in fake_model.calls] == ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1", "gpt-5.4-mini", "gpt-4.1-mini"]
+    assert [m for _, m in fake_model.calls] == ["gpt-4o-mini", "gpt-5.4-mini", "gpt-4.1", "gpt-5.4-mini", "gpt-4.1-mini"]
     assert {r.workflow_id for r in db_session.scalars(select(AIUsageLog))} == {"flow_full_01"}
 
 

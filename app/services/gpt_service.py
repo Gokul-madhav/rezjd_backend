@@ -18,7 +18,7 @@ from typing import Iterable, Any, List, Optional
 from fastapi import HTTPException
 from openai import OpenAI
 
-from app.ai import ai_check, deterministic, edits, fact_check, judge, style as wording
+from app.ai import ai_check, deterministic, facts as resume_facts, edits, fact_check, judge, style as wording
 from app.ai.engine import AIContext, AITaskError, get_settings, run_task, strip_fences
 from app.config import OPENAI_API_KEY, OPENAI_MAX_RETRIES, OPENAI_TIMEOUT_SECONDS
 from app.models import (
@@ -198,6 +198,7 @@ def generate_questions(
 
     entries = edits.resume_entries(resume_text)
     details: list[QuestionDetail] = []
+    weak: list[QuestionDetail] = []
     for item in data.get("questions") or []:
         if isinstance(item, dict):
             text = str(item.get("question") or "").strip()
@@ -207,10 +208,19 @@ def generate_questions(
         else:
             text, why, optional, about = str(item).strip(), "", False, ""
         if text:
-            entry = edits.resolve_entry(about, entries)
-            details.append(QuestionDetail(question=text[:1000], why=why[:600], optional=optional,
-                                          about=entry.title if entry else None))
-    details = details[:max_questions]
+            text = wording.plain_question(text)
+            entry = edits.resolve_entry(about, entries) or edits.entry_named_in(text, entries)
+            if re.search(r"\banywhere\b", text, re.I):
+                entry = None  # the answer may belong to any project, so it must not be tied to one
+            if any(wording.same_question(text, d.question) for d in details + weak):
+                continue
+            detail = QuestionDetail(question=text[:1000], why=why[:600], optional=optional,
+                                    about=entry.title if entry else None)
+            # A figure the resume does not have would put words in the candidate's mouth.
+            invented = fact_check._numbers(text) - fact_check._numbers(resume_text + " " + " ".join(gaps))
+            (weak if invented or wording.weak_question(text) else details).append(detail)
+    # A weak question is only better than having almost none.
+    details = (details + weak[:max(0, 3 - len(details))])[:max_questions]
     if not details:
         raise AITaskError("Question generation returned no questions.", "invalid_output")
     return QuestionsResponse(questions=[d.question for d in details], details=details)
@@ -784,8 +794,19 @@ def resume_integrity_warnings(latex: str, resume_text: str,
     return fact_check.unsupported_resume_content(
         latex, resume_source_text(resume_text, accepted_suggestions)
     ) + edits.placement_problems(latex, resume_text, accepted_suggestions) + [
-        f"Left out of this version: {item}" for item in edits.missing_content(latex, edited_resume)
+        f"Left out of this version: {item}" for item in _left_out(latex, edited_resume)
     ]
+
+
+def _left_out(latex: str, edited_resume: str) -> List[str]:
+    """Whole lines first, then single figures, names and contact details."""
+    lines = edits.missing_content(latex, edited_resume)
+    return lines + [item for item in resume_facts.lost_facts(latex, edited_resume)
+                    if not any(line.split("] ", 1)[-1][:60] in item for line in lines)]
+
+
+# The compiler scales a full page to fit, so nothing has to be cut here.
+_ONE_PAGE_NOTE = "1 page. Do not shorten or leave out anything to reach it: the page is scaled to fit afterwards."
 
 
 def generate_latex_resume(
@@ -799,12 +820,12 @@ def generate_latex_resume(
     preamble = tmpl["preamble"]
 
     if target_pages == 1:
-        page_note = "Keep the resume to EXACTLY 1 page. Condense bullets if needed."
+        page_note = _ONE_PAGE_NOTE
     elif target_pages == 2:
         page_note = "Use up to 2 pages. Keep every real detail; do not pad with invented content."
     else:
         page_note = {
-            "1": "Keep the resume to EXACTLY 1 page. Condense bullets if needed.",
+            "1": _ONE_PAGE_NOTE,
             "2": "Use up to 2 pages. Keep every real detail; do not pad with invented content.",
             "1-2": "Use as many pages as the content requires (1 or 2).",
         }.get(tmpl["pages"], "")
@@ -833,7 +854,9 @@ def generate_latex_resume(
     source = resume_source_text(resume_text, accepted_suggestions)
     unsupported = fact_check.unsupported_resume_content(body, source)
     misplaced = edits.placement_problems(body, resume_text, accepted_suggestions)
-    dropped = edits.missing_content(body, edited_resume)
+    # Small losses (a grade, half a bullet) go straight back in; no second call needed.
+    body = resume_facts.restore(body, edited_resume)
+    dropped = _left_out(body, edited_resume)
     if unsupported or misplaced or dropped:
         notes = []
         if dropped:
@@ -850,13 +873,13 @@ def generate_latex_resume(
                          + "\n".join(f"- {item}" for item in misplaced))
         variables["corrections"] = "\n\n".join(notes)
         try:
-            retry = _generate(use_cache=False)
+            retry = resume_facts.restore(_generate(use_cache=False), edited_resume)
         except AITaskError:
             retry = None
         if retry and (
             len(fact_check.unsupported_resume_content(retry, source))
             + len(edits.placement_problems(retry, resume_text, accepted_suggestions))
-            + len(edits.missing_content(retry, edited_resume))
+            + len(_left_out(retry, edited_resume))
         ) < len(unsupported) + len(misplaced) + len(dropped):
             body = retry
 
