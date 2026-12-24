@@ -10,13 +10,15 @@ fact checks - is done in Python instead of by a model.
 from __future__ import annotations
 
 import logging
+import os
+import re
 import uuid
-from typing import Any, List, Optional
+from typing import Iterable, Any, List, Optional
 
 from fastapi import HTTPException
 from openai import OpenAI
 
-from app.ai import deterministic, edits, fact_check, style as wording
+from app.ai import ai_check, deterministic, edits, fact_check, judge, style as wording
 from app.ai.engine import AIContext, AITaskError, get_settings, run_task, strip_fences
 from app.config import OPENAI_API_KEY, OPENAI_MAX_RETRIES, OPENAI_TIMEOUT_SECONDS
 from app.models import (
@@ -222,8 +224,10 @@ _VALID_IMPACT = {"high", "medium", "low"}
 _IMPACT_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 
-def _detected_issues_block(facts: dict[str, Any]) -> str:
-    lines: list[str] = []
+def _detected_issues_block(facts: dict[str, Any], resume_text: str = "") -> str:
+    lines = [f"{fault}: {text}" for text, fault in edits.lines_to_fix(resume_text)[:16]]
+    if edits.only_internships(resume_text):
+        lines.append("Experience holds only internships: consider Projects above Experience (step 5).")
     for weak in facts["weak_openers"][:8]:
         lines.append(f'Weak opener "{weak["opener"]}": {weak["text"]}')
     for text in facts["long_paragraphs"][:3]:
@@ -236,6 +240,54 @@ def _detected_issues_block(facts: dict[str, Any]) -> str:
     return "\n".join(lines) or "None detected."
 
 
+_LAST = re.compile(r"^\s*last\W*$|\blast under \w+\.$", re.I)
+_LEAVE_OUT = re.compile(r"^\s*leave out\W*$|^Leave .* out of this version\.$", re.I)
+_MARKER = re.compile(r"(?m)^\s*[•●▪◦*–-]\s+")
+
+
+def _structure_item(section, target, original, text, resume_text, entries):
+    """(section, target, original, text) for a reorganisation, or None when there is nothing to do.
+
+    The wording is written here so it always says exactly what code will do.
+    """
+    if original:
+        if edits._replace(resume_text, original, "") is None:
+            return None
+        return section, None, original, f'Remove this line: "{original}"'
+    entry = edits.resolve_entry(target, entries)
+    if entry:
+        if not _LAST.search(text) and not _LEAVE_OUT.search(text) and next(e for e in entries if e.section == entry.section) == entry:
+            return None  # already first
+        name = "Projects" if entry.section == "projects" else "Experience"
+        if _LEAVE_OUT.search(text):
+            if name != "Projects" or sum(e.section == "projects" for e in entries) < 3:
+                return None
+            return name, entry.title, None, f'Leave "{entry.name}" out of this version.'
+        if _LAST.search(text):
+            if name != "Projects" or [e for e in entries if e.section == entry.section][-1] == entry:
+                return None
+            return name, entry.title, None, f'List "{entry.name}" last under {name}.'
+        return name, entry.title, None, f'List "{entry.name}" first under {name}.'
+    if edits.section_key(section) == "projects":
+        probe = Suggestion(id="x", section="Projects", type="structure", suggestion="x")
+        if edits.reorganise(resume_text, probe) is None:
+            return None
+        return "Projects", None, None, "Put Projects above Experience."
+    return None
+
+
+def _one_point_each(raw_items: list[Any]) -> list[Any]:
+    """An addition of two lines is two bullets, each accepted on its own."""
+    out: list[Any] = []
+    for item in raw_items:
+        lines = [x.strip() for x in str(item.get("suggestion") or "").splitlines() if x.strip()] \
+            if isinstance(item, dict) else []
+        single = (len(lines) < 2 or item.get("type") != "addition" or item.get("original")
+                  or edits.section_key(str(item.get("section") or "")) in ("summary", "skills"))
+        out += [item] if single else [{**item, "suggestion": line} for line in lines]
+    return out
+
+
 def build_suggestions(
     raw_items: list[Any], *, resume_text: str, source_text: str, limit: int,
     jd_text: str = "", answers: str = "",
@@ -243,33 +295,53 @@ def build_suggestions(
     """Turn raw model items into validated suggestions (drops unusable ones)."""
     entries = edits.resume_entries(resume_text)
     weak_texts = [w["text"].casefold() for w in deterministic.resume_facts(resume_text)["weak_openers"]]
+    summary = edits.summary_text(resume_text)
+    has_summary_item = False
+    skills_text = edits.section_text(resume_text, "skills")
+    bullets = [wording._stems(line) for line in resume_text.splitlines()]
     out: list[Suggestion] = []
     seen: set[str] = set()
-    for item in raw_items:
+    said: list[set[str]] = []
+    changed: list[str] = []
+    for item in _one_point_each(raw_items):
         if not isinstance(item, dict):
             continue
-        text = str(item.get("suggestion") or "").strip()
+        text = _MARKER.sub("", str(item.get("suggestion") or "")).strip()
         original = item.get("original")
-        original = str(original).strip() if isinstance(original, str) and original.strip() else None
+        original = _MARKER.sub("", str(original)).strip() if isinstance(original, str) and original.strip() else None
         kind = item.get("type") if item.get("type") in _VALID_TYPES else ("rewrite" if original else "addition")
         if kind == "rewrite" and not original:
             kind = "addition"
+        section = str(item.get("section") or "Experience").strip()[:100] or "Experience"
+        target = str(item.get("target") or "").strip()[:300] or None
+        if kind != "structure" and edits.section_key(section) == "summary":
+            # A new summary replaces the old one instead of being added below it.
+            if has_summary_item:
+                continue
+            has_summary_item, original = True, summary
+            kind = "rewrite" if summary else "addition"
+        if kind == "structure":
+            described = _structure_item(section, target, original, text, resume_text, entries)
+            if described is None:
+                continue
+            section, target, original, text = described
         if kind == "addition" and original:
             # New facts merged into an existing bullet replace that bullet.
             kind = "rewrite" if fact_check.original_is_from_resume(original, resume_text) else kind
             original = original if kind == "rewrite" else None
+        # One line of the resume gets one change; a second could not be applied.
+        plain = re.sub(r"\W+", " ", original or "").casefold().strip()
+        if plain and any(plain in other or other in plain for other in changed):
+            continue
         # A "rewrite" must rewrite something that is really in the resume.
-        if kind == "rewrite" and not fact_check.original_is_from_resume(original, resume_text):
+        if kind == "rewrite" and edits._replace(resume_text, original, "") is None:
             continue
-        if kind == "structure" and edits.is_already_first(text, entries):
-            continue
-        section = str(item.get("section") or "Experience").strip()[:100] or "Experience"
-        target = str(item.get("target") or "").strip()[:300] or None
         if kind != "structure":
             text = wording.polish(text, source_text)
             if wording.is_not_resume_text(text):
                 continue
-        if kind == "rewrite":
+        is_summary = kind != "structure" and edits.section_key(section) == "summary"
+        if kind == "rewrite" and not is_summary:
             low = original.casefold()
             weak = any(w[:80] in low or low in w for w in weak_texts)
             if wording.rewrite_problem(original, text, jd_text=jd_text, answers=answers, weak_opener=weak):
@@ -278,6 +350,13 @@ def build_suggestions(
             section = "Skills"
         if kind == "addition" and edits.section_key(section) == "skills":
             target = edits.skill_category(target, resume_text)
+            text = ", ".join(s.strip(" .") for s in text.split(",")
+                             if s.strip(" .") and wording.is_backed(s, source_text) and not re.search(rf"(?<![\w]){re.escape(s.strip(' .'))}(?![\w])", skills_text, re.I))
+            if not text:
+                continue
+        if kind != "structure" and not is_summary and edits.section_key(section) != "skills" \
+                and wording.is_padding(text, source_text):
+            continue
         unplaced = False
         if kind == "addition" and edits.section_key(section) != "skills":
             # The heading decides the section, so a project's bullet can never
@@ -286,35 +365,61 @@ def build_suggestions(
             target = entry.title if entry else None
             if entry:
                 section = "Projects" if entry.section == "projects" else "Experience"
+            if any(len(wording._stems(text) & line) >= 0.75 * max(1, len(wording._stems(text))) for line in bullets):
+                continue  # the resume already says this
             unplaced = entry is None and bool(entries) and edits.section_key(section) in edits.ENTRY_SECTIONS
         needs_info = item.get("needs_info")
         needs_info = str(needs_info).strip()[:1000] if isinstance(needs_info, str) and needs_info.strip() else None
         verdict = fact_check.check_suggestion(
-            suggestion_type=kind, original=original, suggested=text,
+            suggestion_type="addition" if is_summary else kind, original=original, suggested=text,
             source_text=source_text, needs_info=needs_info,
         )
+        if is_summary and verdict["status"] != "verified":
+            # One job term nobody proved ("D2C") must not cost the whole summary.
+            trimmed = text
+            for term in fact_check.unproven_terms(jd_text, source_text):
+                trimmed = re.sub(rf"\b{re.escape(term)}\s+(?=\w)", "", trimmed)
+            if trimmed != text:
+                again = fact_check.check_suggestion(suggestion_type="addition", original=original, suggested=trimmed,
+                                                    source_text=source_text, needs_info=needs_info)
+                if again["status"] == "verified":
+                    text, verdict = trimmed, again
         if verdict["status"] == "rejected":
             continue
         if unplaced:
             verdict["status"] = "needs_confirmation"
             verdict["flags"].append({"code": "placement_unclear", "values": []})
             verdict["messages"].append(fact_check._FLAG_MESSAGES["placement_unclear"])
+        leaves_out = kind == "structure" and (
+            bool(original) and edits.section_key(section) == "publications"
+            or bool(target) and bool(_LEAVE_OUT.search(text)))
+        if leaves_out:  # never part of "accept all": the user decides
+            verdict = {"status": "needs_confirmation", "flags": [{"code": "leaves_out_entry", "values": []}],
+                       "messages": [fact_check._FLAG_MESSAGES["leaves_out_entry"]]}
         key = text.casefold()
-        if key in seen:
+        words = wording._stems(text)
+        if key in seen or (kind == "addition" and len(words) >= 5 and any(
+                len(words & other) >= 0.7 * len(words) for other in said)):
             continue
+        if kind != "structure" and not is_summary:
+            said.append(words)
         seen.add(key)
+        if plain and not is_summary:
+            changed.append(plain)
         keywords = [str(k).strip()[:60] for k in item.get("jd_keywords") or [] if str(k).strip()][:12]
         evidence = item.get("evidence")
         out.append(Suggestion(
             id=str(uuid.uuid4()),
             section=section,
-            target=target if kind == "addition" else None,
+            target=target if kind != "rewrite" else None,
             original=original[:8000] if original else None,
             suggestion=text[:8000],
             reason=str(item.get("reason") or "").strip()[:2000],
             impact=item.get("impact") if item.get("impact") in _VALID_IMPACT else "medium",
             type=kind,
-            category=str(item.get("category") or "").strip()[:60] or None,
+            category=edits.LEAVE_OUT if leaves_out else edits.MOVE_LAST
+            if kind == "structure" and target and _LAST.search(text)
+            else str(item.get("category") or "").strip()[:60] or None,
             style=str(item.get("style") or "").strip()[:40] or None,
             jd_keywords=keywords,
             evidence=str(evidence).strip()[:2000] if isinstance(evidence, str) and evidence.strip() else None,
@@ -329,13 +434,138 @@ def build_suggestions(
 
 def _unused_answers(answered: List[QAPair], suggestions: List[Suggestion]) -> List[QAPair]:
     """Answers that state a fact no suggestion picked up."""
-    used = [wording._stems(s.suggestion) for s in suggestions if s.type != "structure"]
+    used = [wording._stems(s.suggestion) for s in suggestions
+            if s.type != "structure" and edits.section_key(s.section) != "summary"]
     unused = []
     for qa in answered:
         facts = wording._stems(wording.stated_facts(qa.answer))
         if len(facts) >= 4 and not any(len(facts & text) >= min(4, len(facts) * 0.4) for text in used):
             unused.append(qa)
     return unused
+
+
+def _unfixed_lines(resume_text: str, suggestions: List[Suggestion]) -> list[tuple[str, str]]:
+    """Weak bullets that no rewrite or removal touches."""
+    squash = lambda value: re.sub(r"\W+", " ", value or "").casefold().strip()  # noqa: E731
+    touched = [squash(s.original) for s in suggestions if s.original]
+    return [(text, fault) for text, fault in edits.lines_to_fix(resume_text)
+            if not any(squash(text) in done or done in squash(text) for done in touched)][:8]
+
+
+def _removals(resume_text: str, jd_text: str, suggestions: List[Suggestion]) -> list[Suggestion]:
+    """Offer to cut bullets that still state nothing, where the entry keeps enough others."""
+    entries, lines = edits.resume_entries(resume_text), resume_text.splitlines()
+    kept = {}
+    for entry in entries:
+        bullets = sum(1 for line in lines[entry.start + 1:entry.end] if edits._strip_bullet(line.strip())[0])
+        added = sum(1 for s in suggestions if s.type == "addition" and s.target == entry.title)
+        cut = sum(1 for s in suggestions if s.type == "structure" and s.original
+                  and s.original in "\n".join(lines[entry.start:entry.end]))
+        kept[entry.title] = bullets + added - cut
+    out = []
+    for text, fault in _unfixed_lines(resume_text, suggestions):
+        entry = next((e for e in entries if text in re.sub(r"\s+", " ", " ".join(lines[e.start:e.end]))), None)
+        if entry is None or not fault.startswith("duty only") or kept[entry.title] <= 3:
+            continue
+        if len(wording._stems(text) & wording._stems(jd_text)) >= 2:
+            continue  # thin, but it is the only sign of something this job asks for
+        kept[entry.title] -= 1
+        out.append(Suggestion(
+            id=str(uuid.uuid4()), section="Projects" if entry.section == "projects" else "Experience",
+            type="structure", original=text, suggestion=f'Remove this line: "{text}"', impact="low",
+            reason="It names a duty without any detail, and stronger lines around it say more. "
+                   "Keep it if you can add a number or a result.",
+            category="redundancy", validation=SuggestionValidation(status="verified", flags=[], messages=[]),
+        ))
+    return out
+
+
+# How often the judge may send a draft back while the user waits. Off by default:
+# in testing a round added about 40 seconds and $0.07 without a measurable gain.
+JUDGE_ROUNDS = max(0, min(3, int(os.getenv("AI_JUDGE_ROUNDS", "0") or 0)))
+
+
+def _draft(resume_text: str, suggestions: List[Suggestion]) -> str:
+    """The resume as it reads with everything "accept all" would accept."""
+    return edits.apply_changes(resume_text, [
+        s.model_copy(update={"status": "accepted"}) for s in suggestions
+        if not s.needs_info and s.validation.status == "verified"])[0]
+
+
+def _review(suggestions: List[Suggestion], resume_text: str, jd_text: str, answered: List[QAPair],
+            checks: dict[str, Any], ctx: Optional[AIContext], faults: Iterable[str] = ()) -> List[Suggestion]:
+    """Second look at the assembled draft: correct, complete or drop what a strict reader would mark down.
+
+    Every correction goes through the same checks as a first-pass item. One
+    that fails them is ignored and the earlier wording stays.
+    """
+    draft = _draft(resume_text, suggestions)
+    todo = [*faults] + [f"{fault}: {text}" for text, fault in edits.lines_to_fix(draft)[:10]]
+    todo += ai_check.lines_to_humanise(draft)
+    todo += [f"answer not used yet: {qa.question} -> {qa.answer.strip()}" for qa in _unused_answers(answered, suggestions)]
+    data = run_task("resume_review", {
+        "draft_resume": draft,
+        "job_description": jd_text,
+        "candidate_material": checks["source_text"],
+        "resume_entries": "\n".join(f"- {e.title}" for e in edits.resume_entries(resume_text)) or "None.",
+        "unproven_terms": ", ".join(fact_check.unproven_terms(jd_text, checks["source_text"])) or "None.",
+        "must_fix": "\n".join(f"- {line}" for line in todo) or "None.",
+    }, ctx=ctx).data
+
+    squash = lambda value: re.sub(r"\W+", " ", value or "").casefold().strip()  # noqa: E731
+    drafted, drafted_numbers = wording._stems(draft), fact_check._numbers(draft)
+    skill_lines = {squash(x) for x in edits.section_text(draft, "skills").splitlines() if x.strip()}
+    items = [s.model_dump() for s in suggestions]
+    extra: list[dict[str, Any]] = []
+
+    def passes(item: dict[str, Any], before: dict[str, Any]) -> bool:
+        built = build_suggestions([item], **{**checks, "limit": 1})
+        return bool(built) and (built[0].validation.status == "verified" or before["validation"]["status"] != "verified")
+
+    for change in (data.get("changes") or [])[:22]:
+        if not isinstance(change, dict):
+            continue
+        line, new = str(change.get("line") or "").strip(), str(change.get("new") or "").strip()
+        base = {"section": change.get("section"), "target": change.get("target"),
+                "reason": change.get("reason"), "impact": "medium"}
+        is_summary = edits.section_key(str(change.get("section") or "")) == "summary"
+        if line and squash(line) in skill_lines or is_summary and len(new.split()) < 20:
+            continue  # skills are handled by their own step; a stub is no summary
+        index = next((n for n, item in enumerate(items) if item["type"] != "structure" and (
+            (is_summary and edits.section_key(item["section"]) == "summary")
+            or (line and any(squash(part) == squash(line) for part in item["suggestion"].splitlines())))), None)
+        if index is not None:
+            item = items[index]
+            if new:
+                parts = [new] if is_summary else [
+                    new if squash(part) == squash(line) else part for part in item["suggestion"].splitlines()]
+                revised = {**item, "suggestion": "\n".join(parts)}
+                if not is_summary and wording.loses_facts(line, new):
+                    continue
+                if passes(revised, item):
+                    items[index] = revised
+            elif item["type"] == "addition" and not is_summary:
+                items[index] = {**item, "suggestion": ""}  # repeats another point
+        elif line and new:
+            extra.append({**base, "type": "rewrite", "original": line, "suggestion": new})
+        elif line:
+            extra.append({**base, "type": "structure", "original": line, "suggestion": "Remove", "impact": "low"})
+        elif new and edits.section_key(str(change.get("section") or "")) != "skills" and (
+                len(wording._stems(new) - drafted) >= 3 or fact_check._numbers(new) - drafted_numbers):
+            # Only what the draft does not say anywhere yet.
+            extra.append({**base, "type": "addition", "suggestion": new, "impact": "high"})
+    for heading in (data.get("projects_last") or [])[:3]:
+        extra.append({"type": "structure", "section": "Projects", "target": str(heading), "suggestion": "last",
+                      "reason": "The projects closest to this job are read first.", "impact": "medium"})
+    leave_out = data.get("leave_out")
+    for name in (leave_out if isinstance(leave_out, list) else [leave_out])[:2]:
+        if name and str(name).strip():
+            is_entry = edits.resolve_entry(str(name), edits.resume_entries(resume_text)) is not None
+            extra.append({"type": "structure", "section": "Projects" if is_entry else "Publications",
+                          "target": str(name) if is_entry else None, "original": None if is_entry else str(name),
+                          "suggestion": "leave out", "impact": "low",
+                          "reason": "It says little for this job and takes space from the work that does."})
+    return build_suggestions(items + extra, **{**checks, "limit": checks["limit"] + 8}) or suggestions
 
 
 def generate_suggestions(
@@ -347,7 +577,7 @@ def generate_suggestions(
     ) or "The candidate did not answer any follow-up questions. Produce rewrites and structure suggestions only."
     facts = deterministic.resume_facts(resume_text)
     coverage = deterministic.keyword_coverage(resume_text, jd_text)
-    limit = max(4, min(30, _as_int(get_settings().get("generation", {}).get("max_suggestions"), 14)))
+    limit = max(4, min(30, _as_int(get_settings().get("generation", {}).get("max_suggestions"), 18)))
 
     entries = edits.resume_entries(resume_text)
     variables = {
@@ -356,7 +586,7 @@ def generate_suggestions(
         "job_description": jd_text,
         "qa_pairs": qa_block,
         "missing_skills": ", ".join(coverage["missing"]) or "None measured.",
-        "detected_issues": _detected_issues_block(facts),
+        "detected_issues": _detected_issues_block(facts, resume_text),
         "max_suggestions": limit,
     }
     result = run_task("resume_suggestions", variables, ctx=ctx)
@@ -368,20 +598,17 @@ def generate_suggestions(
     raw = list(result.data.get("suggestions") or [])
     suggestions = build_suggestions(raw, **checks)
 
-    unused = _unused_answers(answered, suggestions)
-    if unused:
-        # One follow-up for the answers the first pass skipped.
-        try:
-            extra = run_task("resume_suggestions", {
-                **variables,
-                "qa_pairs": "\n\n".join(f"[Q{i + 1}] {qa.question}\n[A{i + 1}] {qa.answer.strip()}"
-                                        for i, qa in enumerate(unused)),
-                "detected_issues": "Do step 1 only: one addition for each answer above. No rewrites.",
-                "max_suggestions": len(unused),
-            }, ctx=ctx)
-            suggestions = build_suggestions(list(extra.data.get("suggestions") or []) + raw, **checks)
-        except AITaskError:
-            logger.warning("Follow-up for %d unused answer(s) failed", len(unused))
+    try:
+        suggestions = _review(suggestions, resume_text, jd_text, answered, checks, ctx)
+        for _ in range(JUDGE_ROUNDS):
+            verdict = judge.judge_resume(_draft(resume_text, suggestions), jd_text, checks["source_text"], ctx)
+            faults = verdict.fixable_faults()
+            if verdict.passed or not faults:
+                break
+            suggestions = _review(suggestions, resume_text, jd_text, answered, checks, ctx, faults)
+    except AITaskError:
+        logger.warning("The review pass failed; keeping the first draft")
+    suggestions += _removals(resume_text, jd_text, suggestions)
     response = SuggestionsResponse(suggestions=suggestions, targets=[e.title for e in entries][:60])
     # Carried to the router for persistence; not part of the public schema.
     response._prompt = (result.prompt_version_id, result.prompt_label)
@@ -551,10 +778,11 @@ def resume_source_text(resume_text: str, accepted_suggestions: List[Suggestion])
 def resume_integrity_warnings(latex: str, resume_text: str,
                               accepted_suggestions: List[Suggestion]) -> List[str]:
     """Statements the user's material does not support, and approved points gone astray."""
+    edited_resume, _ = edits.apply_changes(resume_text, accepted_suggestions)
     return fact_check.unsupported_resume_content(
         latex, resume_source_text(resume_text, accepted_suggestions)
     ) + edits.placement_problems(latex, resume_text, accepted_suggestions) + [
-        f"Left out of this version: {item}" for item in edits.missing_content(latex, resume_text)
+        f"Left out of this version: {item}" for item in edits.missing_content(latex, edited_resume)
     ]
 
 
@@ -630,6 +858,9 @@ def generate_latex_resume(
         ) < len(unsupported) + len(misplaced) + len(dropped):
             body = retry
 
+    body = edits.drop_invented_dates(body, edited_resume)
+    body = edits.tidy_layout(edits.drop_repeated_places(edits.drop_empty_links(body, resume_text)))
+
     # The preamble is injected in Python - guaranteed correct every time.
     # The mark tells the compiler to check that the PDF really is one page.
     one_page = target_pages == 1 or (target_pages is None and tmpl["pages"] == "1")
@@ -647,9 +878,10 @@ def generate_latex_resume(
     )
     watermark_tex = (
         "\n% RezJd watermark\n"
-        "\\begingroup\\color{white}\\fontsize{1pt}{1pt}\\selectfont"
+        # Takes no room, so it can never push a full page onto a second one.
+        "\\par\\nobreak\\vbox to 0pt{\\vss\\hbox to 0pt{\\color{white}\\fontsize{1pt}{1pt}\\selectfont"
         f"\\mbox{{{REZJD_WATERMARK}}}"
-        "\\endgroup\n"
+        "\\hss}}\n"
     )
     if "\\end{document}" in full_latex and has_color_pkg:
         full_latex = full_latex.replace("\\end{document}", watermark_tex + "\\end{document}", 1)

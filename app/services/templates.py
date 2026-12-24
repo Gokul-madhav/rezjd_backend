@@ -40,8 +40,8 @@ T1_PREAMBLE = r"""\documentclass[letterpaper,10.5pt]{article}
 \setlength{\tabcolsep}{0in}
 \titleformat{\section}{\vspace{-4pt}\scshape\raggedright\normalsize\bfseries}{}{0em}{}[\color{black}\titlerule\vspace{-3pt}]
 \newcommand{\resumeItem}[1]{\item\small{#1}\vspace{-1.5pt}}
-\newcommand{\resumeSubheading}[4]{\vspace{-1pt}\item\begin{tabular*}{0.97\textwidth}[t]{l@{\extracolsep{\fill}}r}\textbf{\small#1} & \small #2\\\textit{\small#3} & \textit{\small #4}\\\end{tabular*}\vspace{-5pt}}
-\newcommand{\resumeProjectHeading}[2]{\item\begin{tabular*}{0.97\textwidth}{l@{\extracolsep{\fill}}r}\textbf{\small#1} \textit{\small$|$ #2}\\\end{tabular*}\vspace{-5pt}}
+\newcommand{\resumeSubheading}[4]{\vspace{-1pt}\item\begin{tabular*}{0.97\textwidth}[t]{l@{\extracolsep{\fill}}r}\textbf{\small#1} & \small #2\\\textit{\small#3} & \textit{\small #4}\\\end{tabular*}\vspace{-1pt}}
+\newcommand{\resumeProjectHeading}[2]{\item\begin{tabular*}{0.97\textwidth}{l@{\extracolsep{\fill}}r}\textbf{\small#1} \textit{\small$|$ #2}\\\end{tabular*}\vspace{-1pt}}
 \newcommand{\resumeSubHeadingListStart}{\begin{itemize}[leftmargin=0.1in, label={}]}
 \newcommand{\resumeSubHeadingListEnd}{\end{itemize}\vspace{-2pt}}
 \newcommand{\resumeItemListStart}{\begin{itemize}[leftmargin=0.18in, itemsep=0pt, topsep=1pt]}
@@ -85,7 +85,7 @@ T2_PREAMBLE = r"""\documentclass[a4paper,10pt]{article}
 
 T2_INSTRUCTIONS = r"""HEADER: centered layout:
 \begin{center}{\LARGE\bfseries FULL NAME}\vspace{2pt}\par
-{\large\color{headergray} Title | Tagline | Keywords}\vspace{3pt}\par
+{\large\color{headergray} Job title}\vspace{3pt}\par
 Phone \; $\bullet$ \; Email \; $\bullet$ \; LinkedIn \; $\bullet$ \; City, State\end{center}
 SECTIONS: use \section*{Title} for each section (Summary, Skills, Experience, Education, Key Achievements, Certifications, Projects).
 SUMMARY: a concise 2-3 sentence paragraph.
@@ -168,7 +168,7 @@ T3_INSTRUCTIONS = r"""HEADER: use tabularx for a two-column header:
 {Institution, City} & \href{linkedin}{\raisebox{0.0\height}{\footnotesize \faLinkedin}\ {LinkedIn Profile}}
 \end{tabularx}
 SECTIONS: use \section{\textbf{Section Title}} for each section.
-EDUCATION: \resumeSubHeadingListStart then \resumeSubheading{Degree}{CGPA: X.X}{Institution, City}{Year Range} then \resumeSubHeadingListEnd.
+EDUCATION: \resumeSubHeadingListStart then \resumeSubheading{Degree}{CGPA: X.X, or empty}{Institution, City}{Year Range} then \resumeSubHeadingListEnd.
 PROJECTS: \resumeSubHeadingListStart then for each project \resumeProject{Project Name}{Description}{}{} then \resumeItemListStart \item{bullet} \resumeItemListEnd, with \vspace{-2mm} between projects. End with \resumeSubHeadingListEnd.
 EXPERIENCE: \resumeSubHeadingListStart then \resumeSubheading{Role}{Location}{Company}{Date Range} then \resumeItemListStart \item{bullet} \resumeItemListEnd. End with \resumeSubHeadingListEnd.
 SKILLS: \begin{itemize}[leftmargin=0.05in, label={}]\small{\item{\textbf{Category}{: items}\\}} for each skill category, end with \end{itemize}.
@@ -204,7 +204,7 @@ SECTIONS: use \section*{Title} for each section.
 EXPERIENCE (\section*{Work Experience}): for each role use \jobtitle{Title}{MM/YYYY -- MM/YYYY or Present}{Company, City, State} then \begin{itemize}[leftmargin=14pt,itemsep=1pt,topsep=1pt] with 3-5 achievement bullets. Separate roles with \vspace{2pt}.
 SKILLS (\section*{Skills}): pipe-separated inline list of skills using \textbar{} as separator.
 SOFTWARE (\section*{Software}): pipe-separated inline list of tools/software.
-EDUCATION (\section*{Education}): \textbf{Degree}\par\textit{Institution}\par Year.
+EDUCATION (\section*{Education}): \textbf{Degree}\par\textit{Institution}\par Year, and CGPA or percentage if the resume gives one.
 CERTIFICATIONS (\section*{Certifications}): list format.
 PROJECTS, ACHIEVEMENTS: include if present in resume.
 IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars. Omit a section the resume does not have."""
@@ -230,14 +230,15 @@ T5_PREAMBLE = r"""\documentclass[letterpaper,10.5pt]{article}
 \color{dark}
 \titleformat{\section}{\Large\bfseries}{}{0em}{}[\vspace{-2pt}\titlerule]
 \titlespacing{\section}{0pt}{6pt}{4pt}
-\newcommand{\roleblock}[4]{{\Large #1}\par\textbf{#2}\par\small\faCalendar\ #3\hspace{12pt}\faMapMarker*\ #4\vspace{4pt}}"""
+\usepackage{etoolbox}
+\newcommand{\roleblock}[4]{\par{\Large #1\par}\textbf{#2}\par\small\ifblank{#3}{}{\faCalendar\ #3\hspace{12pt}}\ifblank{#4}{}{\faMapMarker*\ #4}\par\vspace{3pt}}"""
 
-T5_INSTRUCTIONS = r"""HEADER: left-aligned large bold name: {\fontsize{30}{34}\selectfont\bfseries FULL NAME}, then {\Large\bfseries\color{graytext} Title | Tagline | Keywords}.
+T5_INSTRUCTIONS = r"""HEADER: left-aligned large bold name: {\fontsize{30}{34}\selectfont\bfseries FULL NAME}, then {\Large\bfseries\color{graytext} Job title}.
 CONTACT: \faPhone\ phone \hspace{20pt} \faAt\ email \hspace{20pt} \faLink\ linkedin, then \faMapMarker*\ City, State on next line.
 LAYOUT: two-column using minipages: \begin{minipage}[t]{0.58\textwidth}...LEFT...\end{minipage}\hfill\begin{minipage}[t]{0.37\textwidth}...RIGHT...\end{minipage}\vfill
 LEFT COLUMN — \section*{SUMMARY} (2-3 sentence paragraph), then \section*{EXPERIENCE} with each role as \roleblock{Title}{Company}{Date Range}{City, State} then \begin{itemize}[leftmargin=15pt,itemsep=2pt] bullets. Separate roles with \hrule\vspace{6pt}. Then \section*{EDUCATION} with same \roleblock format (no bullets).
 RIGHT COLUMN — \section*{ACHIEVEMENTS} with icon entries: \faIcon\hspace{8pt}\textbf{Title}\par Description, separated by \hrule with \vspace{8pt}. Use icons like \faComments, \faBolt, \faHeart, \faCheck.
-Then \section*{SKILLS} as \begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}} pairs of \textbf{Skill} per cell.
+Then \section*{SKILLS} as \begin{tabular}{p{0.45\linewidth}p{0.45\linewidth}} with \textbf{Category} & its items when the resume groups its skills; otherwise one plain comma-separated line and no table.
 Then \section*{COURSES} or \section*{CERTIFICATIONS} with \textbf{Name}\par Description, separated by \hrule.
 Then \section*{PASSIONS} or \section*{INTERESTS} with icon entries similar to achievements.
 IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars. Omit a section the resume does not have. Never invent or pad content."""
@@ -260,7 +261,7 @@ T6_PREAMBLE = r"""\documentclass[letterpaper,10pt]{article}
 \titleformat{\section}{\large\bfseries}{}{0em}{}[\color{blueaccent}\titlerule]
 \titlespacing{\section}{0pt}{5pt}{3pt}
 \newcommand{\contactbox}[1]{\colorbox{black}{\parbox{\dimexpr\textwidth-2\fboxsep}{\color{white}\small #1}}}
-\newcommand{\jobhead}[2]{\textbf{#1}\hfill #2}"""
+\newcommand{\jobhead}[2]{\par\textbf{#1}\hfill #2\par}"""
 
 T6_INSTRUCTIONS = r"""HEADER: left-aligned split-color name: {\fontsize{26}{30}\selectfont\bfseries FIRSTNAME {\color{blueaccent} LASTNAME}}, then \vspace{4pt}.
 CONTACT BAR: \contactbox{City, State ZIP \;|\; Phone \;|\; Email} — produces a black bar with white text.
@@ -268,7 +269,7 @@ SECTIONS: use \section*{Title} for each section (Professional Summary, Work Hist
 SUMMARY: a concise 2-4 sentence paragraph — no bullets.
 WORK HISTORY: for each role: \jobhead{Title}{MM/YYYY to MM/YYYY or Current}\par Company -- City, State, then \begin{itemize}[leftmargin=15pt,itemsep=1pt] with 4-6 achievement bullets per role. Separate roles with \vspace{4pt}.
 SKILLS: two-column layout: \begin{multicols}{2}\begin{itemize}[leftmargin=15pt,itemsep=1pt] ... \end{itemize}\columnbreak\begin{itemize}[leftmargin=15pt,itemsep=1pt] ... \end{itemize}\end{multicols}.
-EDUCATION: \textbf{Degree}\par Institution -- City, State\par Graduated: Month Year.
+EDUCATION: \textbf{Degree}\par Institution -- City, State\par Graduated: Month Year, and CGPA or percentage if the resume gives one.
 CERTIFICATIONS: \textbf{Cert Name}\par Issuing Body, with \vspace{2pt} between entries.
 IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars in content. Omit a section the resume does not have."""
 
@@ -319,14 +320,15 @@ T8_PREAMBLE = r"""\documentclass[letterpaper,10pt]{article}
 \faEnvelope\hspace{5pt}\textbf{#1}\hspace{35pt}%
 \faPhone\hspace{5pt}\textbf{#2}\hspace{35pt}%
 \faMapMarker*\hspace{5pt}\textbf{#3}}\vspace{8pt}}}}
-\newcommand{\jobblock}[3]{\textbf{\large #1}\par #2\hspace{5pt}\faMapMarker*\ #3}"""
+\usepackage{etoolbox}
+\newcommand{\jobblock}[3]{\textbf{\large #1}\par #2\ifblank{#3}{}{\hspace{5pt}\faMapMarker*\ #3}}"""
 
-T8_INSTRUCTIONS = r"""HEADER: centered large name in navy color: {\fontsize{30}{34}\selectfont\color{navy} FULL NAME}, then {\Large Title | Tagline}, then \vspace{8pt}.
+T8_INSTRUCTIONS = r"""HEADER: centered large name in navy color: {\fontsize{30}{34}\selectfont\color{navy} FULL NAME}, then {\Large Job title}, then \vspace{8pt}.
 CONTACT BAR: \contactbar{email}{phone}{city, country} — produces a navy bar with gold icons.
 SECTIONS: use \section*{Title} for each section (Summary, Skills, Work Experience, Education, Certifications and Training, Achievements).
 SUMMARY: \begin{itemize}[leftmargin=18pt,itemsep=3pt] with 2-3 strong bullet points summarising the candidate.
 SKILLS: plain comma-separated keywords — no bullets.
-EXPERIENCE: for each role: \jobblock{Title -- Department}{Company Name}{City, Country} then \hfill\faCalendar\ Date Range, then \begin{itemize}[leftmargin=18pt,itemsep=3pt] with 4-7 quantified achievement bullets per role.
+EXPERIENCE: for each role: \jobblock{Title -- Department}{Company Name}{City, Country} then \hfill\faCalendar\ Date Range (leave the icon out when there is no date; for a project put its tech stack in the second field and leave the third empty), then \begin{itemize}[leftmargin=18pt,itemsep=3pt] with 4-7 quantified achievement bullets per role.
 EDUCATION: \textbf{Degree}, then Institution \faMapMarker*\ Location \hfill \faCalendar\ Year.
 CERTIFICATIONS: \begin{itemize}[leftmargin=18pt,itemsep=2pt] bullets.
 ACHIEVEMENTS: \begin{itemize}[leftmargin=18pt,itemsep=2pt] bullets.
@@ -352,17 +354,17 @@ T9_PREAMBLE = r"""\documentclass[12pt,a4paper]{article}
 \setlength{\parindent}{0pt}
 \newcommand{\sidebar}[1]{\begin{minipage}[t]{0.28\textwidth}#1\end{minipage}}
 \newcommand{\mainbody}[1]{\begin{minipage}[t]{0.66\textwidth}#1\end{minipage}}
-\newcommand{\sechead}[1]{{\Large\textbf{#1}}\par\vspace{2pt}\rule{25pt}{1pt}\vspace{10pt}}
+\newcommand{\sechead}[1]{\par\addvspace{8pt}{\large\textbf{#1}\par}\vspace{1pt}\rule{25pt}{1pt}\par\vspace{4pt}}
 \newcommand{\skillbar}[2]{{\small\textbf{#1}}\par\vspace{2pt}\rule{#2\linewidth}{3pt}\vspace{8pt}}
-\newcommand{\jobentry}[3]{\textbf{#1}\hfill{\small #2}\par\vspace{2pt}\textit{#3}\vspace{4pt}}"""
+\newcommand{\jobentry}[3]{\textbf{#1}\hfill{\small #2}\par\vspace{2pt}\textit{#3}\par\vspace{2pt}}"""
 
 T9_INSTRUCTIONS = r"""LAYOUT: This template uses a two-column sidebar layout. Structure the document body as follows:
 \begin{document}\color{text}\begin{center}\begin{minipage}{1.0\textwidth}
 HEADER: Large bold FIRST NAME then LAST NAME on separate lines ({\fontsize{28}{30}\selectfont\textbf{NAME}}), followed by job title, then \hrule.
 BODY: \sidebar{...}\hfill\vrule width 0.5pt\hfill\mainbody{...}
 LEFT SIDEBAR — use \sechead{INFO} for contact details (ADDRESS, PHONE, EMAIL each as \small\textbf{LABEL} then \footnotesize content).
-Then \sechead{SKILLS} with \skillbar{Skill Name}{0.XX} for each skill (XX = proficiency 0.0-1.0).
-Then \sechead{LANGUAGES} with same \skillbar pattern.
+Then \sechead{SKILLS} with, for each skill category, {\small\textbf{Category}}\par{\footnotesize items, comma-separated}\par\vspace{6pt}. Never show a skill level or proficiency bar.
+Then \sechead{LANGUAGES} in the same form, only if the resume lists spoken languages.
 RIGHT MAIN — use \sechead{PROFILE} for a professional summary paragraph.
 Then \hrule, then \sechead{EMPLOYMENT HISTORY} or \sechead{EXPERIENCE}.
 Each job: \jobentry{Title, Company}{Location}{Date range} then \begin{itemize}[leftmargin=*,itemsep=2pt] bullets \end{itemize}.
@@ -416,16 +418,16 @@ T11_PREAMBLE = r"""\documentclass[letterpaper,11pt]{article}
 \setlength{\parindent}{0pt}
 \titleformat{\section}{\normalsize\bfseries\color{navy}}{}{0em}{}[\titlerule]
 \titlespacing{\section}{0pt}{6pt}{2pt}
-\newcommand{\edublock}[4]{\textbf{\color{navy}#1}\hfill\textbf{\color{navy}#2}\par\vspace{2pt}#3\hfill #4}
-\newcommand{\internblock}[4]{\textbf{\color{navy}#1}\hfill\textbf{\color{navy}#2}\par\vspace{2pt}\textbf{#3}\hfill\textbf{#4}}"""
+\newcommand{\edublock}[4]{\par\textbf{\color{navy}#1}\hfill\textbf{\color{navy}#2}\par\vspace{2pt}#3\hfill #4}
+\newcommand{\internblock}[4]{\par\textbf{\color{navy}#1}\hfill\textbf{\color{navy}#2}\par\vspace{2pt}\textbf{#3}\hfill\textbf{#4}\par}"""
 
 T11_INSTRUCTIONS = r"""HEADER: centered layout:
-\begin{center}{\LARGE\bfseries\color{navy} Target Role or Name}\vspace{3pt}\par
-{\large Tagline or Summary Statement}\vspace{6pt}\par
+\begin{center}{\LARGE\bfseries\color{navy} NAME}\vspace{3pt}\par
+{\large Job title}\vspace{6pt}\par
 \textbf{Phone} \;|\; \href{mailto:email}{Email} \;|\; \href{url}{LinkedIn} \;|\; \href{url}{Github}\end{center}
 SECTIONS: use \section*{SECTION TITLE} (all caps) for each section.
 OBJECTIVE: 1-2 sentence paragraph.
-EDUCATION: \edublock{Institution, City}{Date Range}{Degree -- Branch}{CGPA: X.X}
+EDUCATION: \edublock{Institution, City}{Date Range}{Degree -- Branch}{CGPA: X.X, or empty}
 SKILLS: categorized format — \textbf{\color{navy}Category Name}\par items (comma-separated), with \vspace{4pt} between categories.
 CERTIFICATIONS: \textbf{\color{navy}Cert Name, Provider} with \vspace{3pt} between entries.
 INTERNSHIPS: \internblock{Role}{Date Range}{Company}{City} then \begin{itemize}[leftmargin=20pt,itemsep=2pt,topsep=2pt] bullets.

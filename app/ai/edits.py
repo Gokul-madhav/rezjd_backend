@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from app.ai.fact_check import _content_words, _stem, _tex_plain
+from app.services.jobs.skills_vocab import extract_skills
 from app.services.resume_parser import _find_dates, _heading_key, _strip_bullet
 
 ENTRY_SECTIONS = ("experience", "projects")
@@ -147,19 +148,159 @@ def resolve_entry(target: Optional[str], entries: Iterable[Entry]) -> Optional[E
     return scored[0][2]
 
 
-def is_already_first(change: str, entries: list[Entry]) -> bool:
-    """A "move X to the top" change for an entry that already leads its section."""
-    if not re.search(r"\b(?:first|top|lead(?:ing)?|start)\b", change or "", re.I):
-        return False
-    low = change.lower()
-    lead = {e.section: e for e in reversed(entries)}
-    found = [(low.find(re.split(r"\s[–—-]\s|\(", e.name)[0].strip().lower()), e) for e in entries]
-    found = [(at, e) for at, e in found if at >= 0]
-    return bool(found) and min(found, key=lambda f: f[0])[1] in lead.values()
+_AND_VERB = re.compile(r"(?:,|;)?\s(?:and|while|then)\s+(?:also\s+)?[a-z]+(?:ed|ilt|ran|set|cut|ade|rote|ought)\b")
+
+
+def lines_to_fix(resume_text: str) -> list[tuple[str, str]]:
+    """(bullet, fault) for job and project bullets that a strict reader would mark down."""
+    lines = (resume_text or "").splitlines()
+    found: list[tuple[str, str]] = []
+    for entry in resume_entries(resume_text):
+        bullets: list[str] = []
+        for line in lines[entry.start + 1:entry.end]:
+            marked, text = _strip_bullet(line.strip())
+            if marked and text:
+                bullets.append(text)
+            elif bullets and line.strip():
+                bullets[-1] += " " + line.strip()  # wrapped by PDF extraction
+        for text in bullets:
+            words = len(text.split())
+            if words <= 13 and not re.search(r"\d", text) and len(extract_skills(text, limit=5)) == 0:
+                found.append((text, "duty only, no fact"))
+            elif words > 34 or (words > 24 and _AND_VERB.search(text)):
+                found.append((text, "too long or two facts in one bullet"))
+    return found
+
+
+def only_internships(resume_text: str) -> bool:
+    """The experience section has nothing but internships, and there are projects."""
+    entries = resume_entries(resume_text)
+    jobs = [e for e in entries if e.section == "experience"]
+    return bool(jobs) and all(re.search(r"\b(?:intern|internship|trainee)\b", e.title, re.I) for e in jobs) and any(
+        e.section == "projects" for e in entries)
+
+
+_PLACEHOLDER = r"(?:LinkedIn|GitHub|Portfolio|Website|ORCID)"
+_SEPARATOR = r"(?:\\;|\\,|\\quad|\\hspace\{[^{}]*\}|~|\s)*(?:---?|—|–|\$\\(?:cdot|bullet|diamond)\$|\$?\|\$?|\\textbar(?:\{\})?|\\textbullet(?:\{\})?)(?:\\;|\\,|\\quad|\\hspace\{[^{}]*\}|~|\s)*"
+
+
+def drop_repeated_places(body: str) -> str:
+    """{College, Pune}{Pune} prints the city twice: empty the second field."""
+    return re.sub(r"(\{[^{}]*?,\s*([^{},]+(?:,[^{},]+)*)\})(\s*)\{\2(?:,[^{}]*)?\}", r"\1\3{}", body)
+
+
+_YEAR = r"(?:(?:\d{1,2}/|[A-Z][a-z]{2,8}\.?\s+)?(?:19|20)\d\d)"
+_RANGE = re.compile(rf"{_YEAR}\s*(?:--?-?|–|—|to)\s*(?:{_YEAR}|Present|Current|Now|Ongoing)", re.I)
+
+
+def drop_invented_dates(body: str, resume_text: str) -> str:
+    """Templates with a date slot tempt the model to fill it for undated projects.
+
+    A range stays only when one line of the resume holds both of its ends.
+    """
+    def ends(text: str) -> set[str]:
+        found = set(re.findall(r"(?:19|20)\d\d", text))
+        return found | ({"now"} if re.search(r"present|current|now|ongoing|till date|to date", text, re.I) else set())
+
+    dated = [ends(line) for line in (resume_text or "").splitlines()]
+    return _RANGE.sub(lambda m: m.group(0) if any(ends(m.group(0)) <= line for line in dated) else "", body)
+
+
+def tidy_layout(body: str) -> str:
+    """Icons with nothing next to them, and rules drawn through the text above."""
+    body = re.sub(r"(?:\\hfill\s*)?\\fa(?:Calendar|MapMarker)\*?(?:\\ |\{\}|~|[ \t])*(?=\\begin|\\par|\\\\|\n|$)", "", body)
+    body = re.sub(r"\{(?:CGPA|GPA|Percentage)\s*:?\s*\}", "{}", body)
+    # Large text keeps its own line height only if the paragraph ends inside the group.
+    body = re.sub(r"(?m)^(\{\\fontsize\{.*)\}\\par[ \t]*$", r"\1\\par}", body)
+    # A blank line between two columns puts one below the other.
+    body = re.sub(r"\}\s*(\\hfill\s*\\vrule[^\n\\]*\\hfill)\s*(?=\\mainbody)", r"}\1", body)
+    body = re.sub(r"\\textbf\{([^{}]*):\}(?=[ \t]*(?:\\\\|&\s*\\textbf))", r"\\textbf{\1}", body)
+    # A line break with nothing before it, or right before a list, stops the compile.
+    body = re.sub(r"(?m)^[ \t]*\\\\[ \t]*$\n?", "", body)
+    body = re.sub(r"(?:\\hfill|\\\\)\s*(?=\\begin\{itemize\})", "\n", body)
+    return re.sub(r"(?<!\\par)\s*\\hrule(?![a-zA-Z])(?!\s*(?:width|height))(?:\s*\\vspace\{[^{}]*\})?",
+                  r"\\par\\vspace{3pt}\\hrule\\vspace{4pt}\n", body)
+
+
+def drop_empty_links(body: str, resume_text: str) -> str:
+    """Remove "LinkedIn" and similar header slots the candidate has no address for."""
+    def cut(match: re.Match[str]) -> str:
+        site = re.search(_PLACEHOLDER, match.group(0), re.I).group(0).lower()
+        return match.group(0) if site in (resume_text or "").lower() else ""
+
+    link = rf"(?:\\href\{{[^{{}}]*\}}\{{(?:\\\w+\{{)?{_PLACEHOLDER}\}}?\}}|\b{_PLACEHOLDER}\b)"
+    first = re.search(r"\\section", body)
+    end = first.start() if first else len(body)
+    return re.sub(rf"{_SEPARATOR}{link}", cut, body[:end]) + body[end:]
+
+
+def section_text(resume_text: str, key: str) -> str:
+    lines = (resume_text or "").splitlines()
+    return "\n".join("\n".join(lines[s:e]) for k, s, e in _sections(lines) if k == key)
 
 
 def _final_text(item: Any) -> str:
     return re.sub(r"\s+", " ", (item.edited_text or item.suggestion or "")).strip()
+
+
+def _final_lines(item: Any) -> str:
+    """The approved text; a rewrite may split one overloaded bullet into two lines."""
+    parts = [re.sub(r"\s+", " ", _strip_bullet(part.strip())[1]).strip()
+             for part in (item.edited_text or item.suggestion or "").splitlines()]
+    return "\n• ".join(part for part in parts if part)
+
+
+def summary_text(resume_text: str) -> Optional[str]:
+    """The resume's whole summary or objective, as one line."""
+    lines = (resume_text or "").splitlines()
+    found = next(((s, e) for key, s, e in _sections(lines) if key == "summary"), None)
+    return re.sub(r"\s+", " ", " ".join(lines[slice(*found)])).strip() or None if found else None
+
+
+def _section_start(lines: list[str], start: int) -> int:
+    """The heading line of a section whose content starts at ``start``."""
+    return start - 1 if start > 0 and not _strip_bullet(lines[start - 1].strip())[0] and (
+        _heading_key(lines[start - 1].strip(), None)[0] or _OTHER_HEADING.match(lines[start - 1].strip())) else start
+
+
+LEAVE_OUT = "leave_out"  # category of a structure change that drops its target from this version
+MOVE_LAST = "move_last"  # category of a structure change that puts its target at the end
+
+
+def reorganise(text: str, item: Any) -> Optional[str]:
+    """Apply a "structure" change that code understands, else None.
+
+    With ``original`` that line is removed; with ``target`` that job or project
+    moves to the top of its section, or to the end with category MOVE_LAST; for section "Projects" alone, the projects
+    move above the experience.
+    """
+    if item.original:
+        cut = _replace(text, item.original, "\0")
+        if cut is None:
+            return None
+        return "\n".join(line for line in cut.split("\n") if _strip_bullet(line.replace("\0", "").strip())[1].strip(" •-*")
+                         or "\0" not in line).replace("\0", "")
+    lines = text.splitlines()
+    if item.target:
+        entries = resume_entries(text)
+        entry = resolve_entry(item.target, entries)
+        if entry is None:
+            return None
+        first = next(e for e in entries if e.section == entry.section)
+        block = lines[entry.start:entry.end]
+        if getattr(item, "category", None) == LEAVE_OUT:
+            return "\n".join(lines[:entry.start] + lines[entry.end:])
+        if getattr(item, "category", None) == MOVE_LAST:
+            last = [e for e in entries if e.section == entry.section][-1]
+            return "\n".join(lines[:entry.start] + lines[entry.end:last.end] + block + lines[last.end:])
+        return "\n".join(lines[:first.start] + block + lines[first.start:entry.start] + lines[entry.end:])
+    if section_key(item.section) == "projects":
+        spans = {key: (_section_start(lines, s), e) for key, s, e in reversed(_sections(lines))}
+        if "projects" not in spans or "experience" not in spans or spans["projects"] < spans["experience"]:
+            return None
+        (ps, pe), (es, _) = spans["projects"], spans["experience"]
+        return "\n".join(lines[:es] + lines[ps:pe] + lines[es:ps] + lines[pe:])
+    return None
 
 
 def _replace(text: str, original: str, new: str) -> Optional[str]:
@@ -194,6 +335,15 @@ def _add_skills(lines: list[str], span: tuple[int, int], target: Optional[str], 
     if rest.strip():
         target, text = (target or label), rest
     rows = [i for i in range(*span) if ":" in lines[i]]
+    filled = [i for i in range(*span) if lines[i].strip()]
+    if not rows and filled:  # a plain list without categories
+        have = {s.strip(" .•-").casefold() for i in filled for s in lines[i].split(",")}
+        new = ", ".join(s.strip(" .") for s in text.split(",") if s.strip(" .") and s.strip(" .").casefold() not in have)
+        if new and "," in lines[filled[-1]]:
+            lines[filled[-1]] = lines[filled[-1]].rstrip(" ,.") + ", " + new
+        elif new:
+            lines.insert(filled[-1] + 1, f"• {new}")
+        return True
     wanted = _tokens(target)
     match = next((i for i in rows if wanted & _tokens(lines[i].partition(":")[0])), None)
     if match is None:  # no such category: use the general tooling one
@@ -212,15 +362,16 @@ def apply_changes(resume_text: str, accepted: Iterable[Any]) -> tuple[str, list[
     """Return the edited resume and the changes code could not place itself."""
     text = resume_text
     leftovers: list[Any] = []
+    structure: list[Any] = []
     additions: list[Any] = []
     for item in accepted:
         new = _final_text(item)
         if not new:
             continue
         if item.type == "structure":
-            leftovers.append(item)
+            structure.append(item)
         elif item.original:
-            replaced = _replace(text, item.original, new)
+            replaced = _replace(text, item.original, _final_lines(item))
             if replaced is None:
                 leftovers.append(item)
             else:
@@ -238,6 +389,9 @@ def apply_changes(resume_text: str, accepted: Iterable[Any]) -> tuple[str, list[
             while end > entry.start + 1 and not lines[end - 1].strip():
                 end -= 1
             lines.insert(end, f"• {new}")
+        elif key == "summary" and span is None and _sections(lines):
+            at = _section_start(lines, _sections(lines)[0][1])
+            lines[at:at] = ["SUMMARY", new]
         elif key in ENTRY_SECTIONS or span is None:
             leftovers.append(item)
             continue
@@ -251,6 +405,14 @@ def apply_changes(resume_text: str, accepted: Iterable[Any]) -> tuple[str, list[
                 end -= 1
             lines.insert(end, new if key == "summary" else f"• {new}")
         text = "\n".join(lines)
+    for item in structure:
+        changed = reorganise(text, item)
+        if changed is None:
+            leftovers.append(item)
+        else:
+            text = changed
+    if text != resume_text:  # one bullet style, whatever the original mixed
+        text = re.sub(r"(?m)^(\s*)[-*–]\s+(?=\S)", r"\1• ", text)
     return text, leftovers
 
 
@@ -338,7 +500,8 @@ def placement_problems(latex: str, resume_text: str, accepted: Iterable[Any]) ->
             continue
         if entry is None or entry not in heads.values():
             continue
-        above = [i for i in heads if i <= at]
-        if not above or heads[max(above)] != entry:
+        # The summary may state the same fact; one good match under the right heading is enough.
+        close = [i for i in range(len(stems)) if _overlap(wanted, stems[i]) >= max(0.6, _overlap(wanted, stems[at]) - 0.15)]
+        if not any(heads[max(above)] == entry for i in close if (above := [h for h in heads if h <= i])):
             problems.append(f'Approved point is in the wrong place, it belongs under "{entry.name}": "{text[:160]}"')
     return problems

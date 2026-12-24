@@ -16,7 +16,6 @@ Repair loop:
   validate -> compile -> on error: GPT repair -> compile again  (MAX_RETRIES = 2)
 """
 import asyncio
-import io
 import logging
 import re
 import shutil
@@ -36,6 +35,7 @@ from app.config import (
     LATEX_TIMEOUT_SECONDS,
     TEXLIVE_TIMEOUT_SECONDS,
 )
+from app.services import page_fit
 from app.services.latex_validator import validate_latex, ValidationResult
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,7 @@ class CompileResult:
     validation_errors: Optional[str] = None
     attempts: int = 0
     engine: str = ""
+    layout: Optional["page_fit.Layout"] = None
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +244,7 @@ async def _compile_texlive_net(latex_source: str) -> tuple[bool, bytes, str]:
             return True, resp.content, ""
 
         # API returned an error page (or the compile log) instead of a PDF
-        error_text = resp.text[:3000] or f"HTTP {resp.status_code} ({content_type})"
+        error_text = _parse_error_log(resp.text)[:3000] or f"HTTP {resp.status_code} ({content_type})"
         return False, b"", error_text
 
     except httpx.TimeoutException:
@@ -423,45 +424,34 @@ async def _compile_with_texlive(
 # ---------------------------------------------------------------------------
 ONE_PAGE_MARK = "% rezjd: fit on 1 page"
 
-# Tighter layouts tried in order when a one-page resume runs over. Text and
-# content never change, and the smallest body size stays readable (8.6pt).
-_TIGHTER = (
-    r"\linespread{0.94}\addtolength{\textheight}{0.35in}\addtolength{\topmargin}{-0.1in}",
-    r"\linespread{0.92}\addtolength{\textheight}{0.45in}\addtolength{\topmargin}{-0.15in}"
-    r"\AtBeginDocument{\renewcommand{\small}{\fontsize{8.6}{10}\selectfont}}",
-)
-
-
-def _page_count(pdf_bytes: bytes) -> int:
-    import pdfplumber
-
-    try:
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            return len(pdf.pages)
-    except Exception:
-        return 0
-
 
 async def compile_latex(
     latex_source: str,
     repair_fn: Callable[[str, str], Awaitable[str]],
 ) -> CompileResult:
-    """Compile, then tighten the spacing of a one-page resume that runs over."""
+    """Compile, then fit the resume on one page where that is asked for.
+
+    Text that runs off the paper (columns cannot break across pages) is
+    rescued the same way, also in a two-page resume.
+    """
     result = await _compile_pipeline(latex_source, repair_fn)
-    if not result.success or result.attempts > 1 or ONE_PAGE_MARK not in latex_source:
+    if not result.success:
         return result
-    if await asyncio.to_thread(_page_count, result.pdf_bytes) <= 1:
+    result.layout = await asyncio.to_thread(page_fit.measure, result.pdf_bytes)
+    one_page = ONE_PAGE_MARK in latex_source
+    if result.attempts > 1 or not (result.layout.cut_off or one_page and result.layout.pages > 1):
         return result
 
     async def no_repair(_error: str, _source: str) -> str:
         return ""
 
-    for tighter in _TIGHTER:
-        source = latex_source.replace("\\begin{document}", tighter + "\n\\begin{document}", 1)
-        fitted = await _compile_pipeline(source, no_repair)
-        if fitted.success and await asyncio.to_thread(_page_count, fitted.pdf_bytes) == 1:
+    fitted = await _compile_pipeline(page_fit.fit_source(latex_source), no_repair)
+    if fitted.success:
+        fitted.layout = await asyncio.to_thread(page_fit.measure, fitted.pdf_bytes)
+        if fitted.layout.pages == 1 and not fitted.layout.cut_off:
             return fitted
-    return result  # too much content for one page: keep the normal layout
+    logger.warning("One-page fit failed: %s", (fitted.error_log or fitted.validation_errors or "still too long")[:300])
+    return result
 
 
 async def _compile_pipeline(

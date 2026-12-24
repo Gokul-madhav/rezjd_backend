@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_PRICING: dict[str, dict[str, float]] = {
     "gpt-4o": {"input": 2.50, "cached_input": 1.25, "output": 10.00},
     "gpt-4o-mini": {"input": 0.15, "cached_input": 0.075, "output": 0.60},
+    "gpt-5.4": {"input": 2.50, "cached_input": 0.25, "output": 15.00},
     "gpt-4.1": {"input": 2.00, "cached_input": 0.50, "output": 8.00},
     "gpt-4.1-mini": {"input": 0.40, "cached_input": 0.10, "output": 1.60},
     "gpt-4.1-nano": {"input": 0.10, "cached_input": 0.025, "output": 0.40},

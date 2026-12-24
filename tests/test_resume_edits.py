@@ -13,7 +13,7 @@ from app.ai.engine import Usage
 from app.ai.workflows import BUILTIN_LABEL, WORKFLOWS
 from app.db.ai_models import AIPromptVersion
 from app.models import QAPair, Suggestion
-from app.services import gpt_service, latex_compiler
+from app.services import gpt_service, latex_compiler, page_fit
 from app.services.extractor import extract_text_from_docx
 from app.services.latex_validator import validate_latex
 
@@ -178,26 +178,29 @@ def test_every_answer_is_used_and_denials_never_are():
         item(section="Summary", suggestion="Note: while I have not used Kubernetes, I know Docker."),
         item(target="CallDesk", suggestion="Ran the call services on Kubernetes."),
     ]}
-    second = {"suggestions": [
-        item(target="FindIt (RAG)", suggestion="Reranked the top 20 results with a cross-encoder model."),
+    second = {"changes": [
+        {"line": None, "new": "• Reranked the top 20 results with a cross-encoder model.",
+         "section": "Projects", "target": "FindIt (RAG)", "reason": "r"},
     ]}
     seen = answer_with(first, second)
     result = gpt_service.generate_suggestions(RESUME, JD, qa)
     by_text = {s.suggestion: s for s in result.suggestions}
-    assert len(seen) == 2 and "How is FindIt ranked?" in seen[1] and "How do events move" not in seen[1]
+    assert len(seen) == 2
+    assert "answer not used yet: How is FindIt ranked?" in seen[1] and "answer not used yet: How do events" not in seen[1]
     redis = by_text["Used Redis Streams to pass call events to the report worker."]
     # Filed under Experience by the model; the heading decides.
     assert redis.section == "Projects" and redis.target.startswith("CallDesk") and redis.validation.status == "verified"
     assert by_text["Reranked the top 20 results with a cross-encoder model."].target.startswith("FindIt")
     assert not any("have not" in text for text in by_text)
     # Denied tools are not evidence.
-    assert by_text["Ran the call services on Kubernetes."].validation.status == "needs_confirmation"
+    assert not any("Kubernetes" in text for text in by_text)
     assert result.targets[1].startswith("CallDesk")
 
 
 def test_unplaced_addition_is_flagged():
     [only] = gpt_service.build_suggestions([item(suggestion="Wrote the billing service in Python.")],
-                                           resume_text=RESUME, source_text=RESUME, limit=5)
+                                           resume_text=RESUME, limit=5,
+                                           source_text=RESUME + "\nI wrote the billing service.")
     assert only.target is None and only.validation.flags[-1]["code"] == "placement_unclear"
 
 
@@ -282,21 +285,36 @@ def test_validator_accepts_tables_and_still_catches_mistakes():
     assert not validate_latex(doc("\\textbf{open")).valid
 
 
-def test_one_page_resume_is_tightened_until_it_fits(monkeypatch):
-    sources = []
+def compiled_with(monkeypatch, *layouts):
+    sources, queue = [], list(layouts)
 
     async def compiled(source, repair):
         sources.append(source)
         return latex_compiler.CompileResult(success=True, pdf_bytes=str(len(sources)).encode(), attempts=1)
 
     monkeypatch.setattr(latex_compiler, "_compile_pipeline", compiled)
-    monkeypatch.setattr(latex_compiler, "_page_count", lambda pdf: 1 if pdf == b"3" else 2)
-    source = latex_compiler.ONE_PAGE_MARK + "\n\\begin{document}x\\end{document}"
-    assert asyncio.run(latex_compiler.compile_latex(source, None)).pdf_bytes == b"3"
-    assert "linespread" not in sources[0] and "8.6" in sources[2]
-    sources.clear()
-    asyncio.run(latex_compiler.compile_latex("\\begin{document}x\\end{document}", None))
-    assert len(sources) == 1  # other documents are compiled once
+    monkeypatch.setattr(latex_compiler.page_fit, "measure", lambda pdf: queue.pop(0))
+    return sources
+
+
+def test_one_page_resume_is_scaled_until_it_fits(monkeypatch):
+    Layout = page_fit.Layout
+    body = "\\documentclass{article}\n%s\n\\begin{document}\nHello\\newpage there\n\\end{document}"
+    source = body % latex_compiler.ONE_PAGE_MARK
+    sources = compiled_with(monkeypatch, Layout(pages=2), Layout(pages=1, body_pt=8))
+    assert asyncio.run(latex_compiler.compile_latex(source, None)).pdf_bytes == b"2"
+    assert "rzfit" in sources[1] and "Hello there" in sources[1] and validate_latex(sources[1]).valid
+
+    sources = compiled_with(monkeypatch, Layout(pages=1))
+    asyncio.run(latex_compiler.compile_latex(source, None))
+    assert len(sources) == 1  # it already fits
+    sources = compiled_with(monkeypatch, Layout(pages=2))
+    asyncio.run(latex_compiler.compile_latex(body % "", None))
+    assert len(sources) == 1  # two pages are fine here
+    compiled_with(monkeypatch, Layout(pages=2, cut_off=True), Layout(pages=1))
+    assert asyncio.run(latex_compiler.compile_latex(body % "", None)).pdf_bytes == b"2"  # lost text is rescued
+    compiled_with(monkeypatch, Layout(pages=2), Layout(pages=2))
+    assert asyncio.run(latex_compiler.compile_latex(source, None)).pdf_bytes == b"1"
 
 
 def test_layout_and_reformatted_content_raise_no_false_alarm():

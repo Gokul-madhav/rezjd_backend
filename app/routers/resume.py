@@ -27,6 +27,7 @@ from app.services.gpt_service import (
     repair_latex,
     resume_integrity_warnings,
 )
+from app.services import page_fit
 from app.services.latex_compiler import compile_latex
 from app.services.store import AppStore
 from app.services.suggestions import link_to_version
@@ -247,6 +248,8 @@ async def compile_resume(
         headers={
             "Content-Disposition": 'attachment; filename="resume.pdf"',
             "X-Compile-Engine": result.engine,
+            **({"X-Resume-Small-Text": f"{result.layout.body_pt:g}"}
+               if result.layout and 0 < result.layout.body_pt < page_fit.READABLE_PT else {}),
             "X-Compile-Attempts": str(result.attempts),
         },
     )

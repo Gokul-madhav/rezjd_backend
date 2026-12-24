@@ -22,7 +22,9 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
                 f"PDF has too many pages (maximum {config.MAX_PDF_PAGES})."
             )
         for page in pages:
-            page_text = page.extract_text()
+            # Scaled to the font size: the fixed default glues the words of small,
+            # tightly set lines together.
+            page_text = page.extract_text(x_tolerance_ratio=0.15)
             if page_text:
                 text_parts.append(page_text)
     return "\n".join(text_parts).strip()

@@ -54,12 +54,21 @@ _FLAG_MESSAGES = {
     "claim_requires_confirmation": "Makes a claim your resume does not state",
     "meaning_drift": "Wording moves a long way from the original sentence",
     "placement_unclear": "Choose which job or project this belongs to",
+    "leaves_out_entry": "Leaves a whole project out of this version. Your original resume keeps it",
     "needs_user_information": "A stronger version needs a fact only you can supply",
 }
 
 
 # Tools that prove a practice the vocabulary knows under another name.
 _IMPLIED = {"ci/cd": ("github actions", "gitlab ci", "jenkins", "circleci", "azure pipelines")}
+
+
+def unproven_terms(jd_text: str, source: str) -> list[str]:
+    """Tools and abbreviations the job names and the candidate's material does not."""
+    low = (source or "").lower()
+    names = extract_skills(jd_text or "", limit=80) + re.findall(r"\b(?=\w*[A-Z]\w*[A-Z])[A-Z][A-Za-z0-9]{2,7}\b", jd_text or "")
+    have = {s.casefold() for s in extract_skills(source or "", limit=200)}
+    return [n for n in dict.fromkeys(names) if n.lower() not in low and not _known(n, have, low)][:40]
 
 
 def _known(skill: str, skills: set[str], source_low: str) -> bool:
@@ -119,6 +128,14 @@ def check_suggestion(
         ]
         if extra_tech:
             flags.append({"code": "unsupported_technology", "values": extra_tech[:8]})
+
+        # Abbreviations taken over from the job post (ECG, SAP, CFA) are claims too.
+        known_low = {t.casefold() for t in extra_tech}
+        extra_terms = sorted({t for t in re.findall(r"\b[A-Z][A-Z0-9]{2,}\b", suggested)
+                              if t not in source and not re.search(rf"\b{t}s?\b", source, re.I) and t.casefold() not in known_low
+                              and not (t == "CD" or "CI/CD" in suggested and t in ("CI", "CD"))})
+        if extra_terms and not suggested.isupper():
+            flags.append({"code": "unsupported_technology", "values": extra_terms[:8]})
 
         for name, pattern, evidence in _CLAIMS:
             match = pattern.search(suggested)

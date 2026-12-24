@@ -262,7 +262,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Operation-ID", "X-Requested-With"],
-    expose_headers=["X-Compile-Engine", "X-Compile-Attempts"],
+    expose_headers=["X-Compile-Engine", "X-Compile-Attempts", "X-Resume-Small-Text"],
     max_age=600,
 )
 

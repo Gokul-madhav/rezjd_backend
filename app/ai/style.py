@@ -14,13 +14,20 @@ from app.services.jobs.skills_vocab import extract_skills
 
 # Included in every prompt that writes resume text.
 STYLE_RULES = """WRITING STYLE
-- Write like an engineer describing their own work: plain verb first, then the thing, then the result.
-- Plain verbs: built, wrote, added, cut, moved, tested, designed, trained, fixed, ran, set up.
+- Write like someone good at this job describing their own work: plain verb first, then the thing, then the result.
+- Plain verbs that fit the field: built, wrote, cut, tested, trained, ran, set up, treated, filed, sold, taught, audited.
 - Never use: leveraged, utilized, spearheaded, orchestrated, championed, fostered, harnessed,
   seamless, robust, cutting-edge, state-of-the-art, innovative, comprehensive, dynamic, holistic,
   scalable solutions, passionate, proven track record, showcasing, demonstrating, underscoring.
 - No em dashes, no semicolons, no "resulting in improved efficiency" style endings. End on a fact.
-- One sentence, 12 to 28 words. Do not start every line with the same verb."""
+- One idea per bullet, 6 to 26 words. Vary the verbs: no two bullets of one entry start with the same one.
+- It must sound like a person, not a generator. Mix short blunt lines (6 to 10 words) with longer ones. Do not
+  build two lines in a row the same way. At most one bullet in four may end in ", doing X" or "by doing X":
+  say it as "and" or "so", or put the work first and the number last ("Added a cache; pages now load in 1 s"
+  becomes "Added a cache and got page loads down to 1 s").
+- No neat groups of three unless the facts really are three. Keep the candidate's own specific words, tool names
+  and odd details: they are what makes it theirs.
+- Never open with "Covers", "Experience includes", "Skilled in", "Hands-on with" or "Experienced in"."""
 
 _SWAPS = [(re.compile(rf"\b{pattern}\b", re.I), new) for pattern, new in (
     (r"leverag(?:ed|es)", "used"), (r"leveraging", "using"), (r"leverage", "use"),
@@ -94,7 +101,7 @@ def polish(text: str, source: str = "") -> str:
 
 def is_not_resume_text(text: str) -> bool:
     """First-person remarks and "I have not used X" notes never belong in a resume."""
-    return bool(_NOT_RESUME_TEXT.search(text or ""))
+    return bool(_NOT_RESUME_TEXT.search(text or "") or re.search(r"\bI [a-z]", text or ""))
 
 
 def _all_numbers(text: str) -> set[str]:
@@ -102,11 +109,39 @@ def _all_numbers(text: str) -> set[str]:
     return _numbers(text) | words
 
 
+WEAK_START = re.compile(
+    r"\s*(?:responsible for|worked (?:on|with)|helped|assisted|handl(?:ed|ing)|involved in|participated in|did|made|"
+    r"part of|tasked with|duties)\b", re.I)
+
+
+# "Achieved X, by building Y": the sentence shape model text falls back on.
+MOULD = re.compile(r",\s+(?:thereby\s+|by\s+|via\s+|while\s+)?[a-z]+ing\b", re.I)
+
+
+_NAMED = re.compile(r"(?<![.!?] )(?<!^)\b(?:[A-Z][\w+#.-]*\w|\w*[a-z][A-Z]\w*)")
+
+
+def loses_facts(original: str, suggested: str) -> bool:
+    """A shorter line is only better when it still says everything that was true."""
+    if _all_numbers(original) - _all_numbers(suggested):
+        return True
+    if len(original.split()) < 8:
+        return False
+    kept = _stems(suggested) | _stems("made every actionable achieved targeted successfully various effectively")
+    named = set().union(*(_stems(name) for name in _NAMED.findall(original)), set())
+    if named - kept - _GENERIC:
+        return True
+    lost = _stems(original) - kept - _GENERIC
+    return len(lost) >= 4 or len(lost) >= 3 and len(lost) > 0.3 * len(_stems(original))
+
+
 def rewrite_problem(original: str, suggested: str, *, jd_text: str, answers: str,
                     weak_opener: bool = False) -> Optional[str]:
     """Why a rewrite should not be shown, or None when it earns its place."""
     if _all_numbers(original) - _all_numbers(suggested):
         return "drops a number"
+    if loses_facts(original, suggested):
+        return "drops a fact"
     new = _stems(suggested) - _stems(original) - _GENERIC
     if len(new & (_stems(answers) - _stems(original))) >= 2:
         return None  # brings in something the candidate told us
@@ -116,18 +151,50 @@ def rewrite_problem(original: str, suggested: str, *, jd_text: str, answers: str
         return None
     if len(new & _stems(jd_text)) >= 2:
         return None
-    if weak_opener and not (_numbers(original) or re.search(r"\b(?:by|via|using)\b", original, re.I)):
-        return None  # "Worked on X" with nothing else to say how or what came of it
+    if weak_opener and not WEAK_START.match(suggested):
+        return None  # "Responsible for X", "Worked on X" now says what was done
+    if len([line for line in suggested.splitlines() if line.strip()]) > 1:
+        return None  # two facts that shared one bullet are now apart
+    if MOULD.search(original) and not MOULD.search(suggested):
+        return None  # "Achieved X, by building Y" in every bullet reads like a template
     before, after = len(original.split()), len(suggested.split())
-    if before > 30 and after <= 0.8 * before:
+    if before >= 12 and after <= 0.75 * before:
         return None  # a long line made clearly shorter
     return "only swaps words"
+
+
+def is_padding(suggested: str, source: str) -> bool:
+    """A line without a number that adds several words the candidate never used.
+
+    "Did documentation" -> "Completed documentation in accordance with hospital
+    protocols" reads better and says something nobody told us.
+    """
+    if _numbers(suggested):
+        return False
+    words = _stems(suggested)
+    new = words - _stems(source) - _GENERIC
+    return len(new) >= 2 and len(new) >= 0.25 * len(words)
 
 
 def is_skill_list(text: str) -> bool:
     """"Redis Streams, Grafana": names only, so it belongs in the skills section."""
     parts = [p.strip() for p in (text or "").split(",")]
     return all(p and len(p.split()) <= 3 for p in parts) and not text.rstrip().endswith(".")
+
+
+def is_backed(skill: str, source: str) -> bool:
+    """A skill counts when the material names it, or has its words close together.
+
+    "Reranked the results with a cross-encoder" proves "cross-encoder
+    reranking". Words from two unrelated facts do not make a new skill.
+    """
+    name, words = skill.strip(" .").lower(), _stems(skill)
+    if name in (source or "").lower():
+        return True
+    found = [_stems(w) & words for w in re.findall(r"[\w+#./-]+", source or "")]
+    need = max(1, -(-len(words) // 2)) if len(words) != 2 else 2
+    return bool(words) and any(
+        len(set().union(*found[i:i + 9])) >= need for i in range(len(found)) if found[i])
 
 
 _SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+|\bbut\b", re.I)

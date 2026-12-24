@@ -98,6 +98,7 @@ def fake_model():
     model = FakeModel({
         "resume_analysis": ANALYSIS_JSON, "question_generation": QUESTIONS_JSON,
         "resume_suggestions": SUGGESTIONS_JSON,
+        "resume_review": {"changes": []},
         "latex_generation": typeset(RESUME),
         "sentence_rewrite": {"suggestion": "Built a machine learning model that detects diseases from medical images.",
                              "reason": "Clearer.", "jd_keywords": [], "needs_info": None},
@@ -394,8 +395,8 @@ def test_full_flow_call_count_and_models(db_session, fake_model):
     assert "\\begin{document}" in latex and scores["updated_ats_score"] >= analysis.ats_score
     # Deterministic pre-check skipped the classifier; rescoring made no call.
     assert [w for w, _ in fake_model.calls] == [
-        "resume_analysis", "question_generation", "resume_suggestions", "latex_generation"]
-    assert [m for _, m in fake_model.calls] == ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1-mini", "gpt-4.1-mini"]
+        "resume_analysis", "question_generation", "resume_suggestions", "resume_review", "latex_generation"]
+    assert [m for _, m in fake_model.calls] == ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1", "gpt-5.4", "gpt-4.1-mini"]
     assert {r.workflow_id for r in db_session.scalars(select(AIUsageLog))} == {"flow_full_01"}
 
 
