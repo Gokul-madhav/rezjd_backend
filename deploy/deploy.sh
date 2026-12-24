@@ -38,12 +38,12 @@ PY
 echo "Applying database migrations..."
 docker compose run --rm --no-deps -T api alembic upgrade head
 
-docker compose up -d --remove-orphans --wait --wait-timeout 180 || {
+# Recreate even when the image is the same: the secrets and the Caddyfile are
+# mounted, and a running container would keep the old ones.
+docker compose up -d --remove-orphans --force-recreate --wait --wait-timeout 180 || {
   docker compose logs --tail 80
   fail "the stack did not become healthy; logs are above."
 }
-# The Caddyfile is mounted, so compose does not notice when only it changed.
-docker compose restart caddy
 
 docker compose exec -T api python -c \
   "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8000/healthz/database', timeout=15).read().decode())"

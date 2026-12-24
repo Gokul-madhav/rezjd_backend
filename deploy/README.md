@@ -3,6 +3,40 @@
 Caddy handles HTTPS on ports 80/443 and forwards to the API container. The API
 itself is not exposed. PostgreSQL (Supabase), Firebase and R2 stay where they are.
 
+## Quick way: from your Windows PC
+
+**Once, in AWS and at your domain provider**
+
+1. EC2 -> Launch instance: Ubuntu 24.04 LTS (64-bit x86), `t3.small`, 20 GB disk. Create a key pair and
+   keep the `.pem` file, for example in `C:\Users\<you>\.ssh\rezjd.pem`.
+2. Security group, inbound: port 22 from **My IP**, ports 80 and 443 from anywhere.
+3. Elastic IPs -> Allocate -> Associate with the instance.
+4. At your domain provider, add a DNS **A record**: name `api`, value the Elastic IP.
+5. In `environments.secrets.json`, under `production`, fill in `RAZORPAY_WEBHOOK_SECRET` (see
+   "Razorpay webhook" below) and your current OpenAI key.
+
+**Every time you deploy** (the first time and for updates)
+
+Commit your changes, then run:
+
+```powershell
+cd D:\personal\rezjd\rezjd_backend
+powershell -ExecutionPolicy Bypass -File deploy\deploy-from-pc.ps1 -ServerIp <elastic-ip> -KeyFile <path to .pem>
+```
+
+It checks everything first and asks before it changes anything. When it says DONE, follow
+"Switch over" below the first time.
+
+**Go back** to the version before, if an update is bad (database migrations stay):
+
+```bash
+ssh -i <key.pem> ubuntu@<elastic-ip>
+mv rezjd_backend rezjd_backend.bad && mv rezjd_backend.previous rezjd_backend
+cd rezjd_backend/deploy && docker compose up -d --build --force-recreate
+```
+
+The steps below do the same by hand.
+
 ## 1. Create the instance
 
 - Ubuntu 24.04 LTS, `t3.small` (2 GB RAM) or larger, 20 GB gp3 disk.
@@ -101,7 +135,7 @@ is started it waits, and takes over within about 3 minutes if the first dies.
 ```bash
 git pull && bash deploy/deploy.sh                 # update
 cd deploy && docker compose logs -f api           # logs
-cd deploy && docker compose restart api           # after editing environments.secrets.json
+cd deploy && docker compose up -d --force-recreate api   # after editing environments.secrets.json
 ```
 
 Roll back: `git checkout <old-commit> && bash deploy/deploy.sh`. This does not
