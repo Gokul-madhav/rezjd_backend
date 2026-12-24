@@ -163,6 +163,22 @@ def rewrite_problem(original: str, suggested: str, *, jd_text: str, answers: str
     return "only swaps words"
 
 
+_FIELD = re.compile(r"\s+(?:in|for|within|across)\s+(?:the\s+|an?\s+)?([^,.;:]+)(?=[,.;:]|$)")
+
+
+def drop_borrowed_field(summary: str, source: str, jd_text: str) -> str:
+    """"Junior data analyst in food delivery operations" when only the job post
+    mentions food delivery: the employer's field is not the candidate's."""
+    known, asked = _stems(source), _stems(jd_text)
+
+    def cut(match: re.Match[str]) -> str:
+        words = _stems(match.group(1)) - _GENERIC
+        borrowed = (words & asked) - known
+        return "" if len(borrowed) >= 2 and not words & known or words and borrowed == words else match.group(0)
+
+    return _FIELD.sub(cut, summary)
+
+
 def is_padding(suggested: str, source: str) -> bool:
     """A line without a number that adds several words the candidate never used.
 

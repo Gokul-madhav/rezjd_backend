@@ -341,6 +341,8 @@ def build_suggestions(
             if wording.is_not_resume_text(text):
                 continue
         is_summary = kind != "structure" and edits.section_key(section) == "summary"
+        if is_summary:
+            text = wording.drop_borrowed_field(text, source_text, jd_text)
         if kind == "rewrite" and not is_summary:
             low = original.casefold()
             weak = any(w[:80] in low or low in w for w in weak_texts)

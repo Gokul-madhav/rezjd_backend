@@ -154,7 +154,7 @@ def _is_transient(exc: Exception) -> bool:
 # Settings (admin-editable, cached briefly)
 # ---------------------------------------------------------------------------
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "ai.allowed_models": {"models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "gpt-4.1-nano", "gpt-5.4"]},
+    "ai.allowed_models": {"models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "gpt-4.1-nano", "gpt-5.4", "gpt-5.4-mini"]},
     "ai.pricing": {},
     # Per-task guard rails applied on top of the prompt's own model config.
     "ai.limits": {"max_output_tokens_ceiling": 8000, "cache_enabled": True},

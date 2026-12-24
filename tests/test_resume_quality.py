@@ -264,3 +264,12 @@ def test_columns_stay_side_by_side_and_lone_skills_lose_their_colon():
                             "\\textbf{Epic EHR:} & \\textbf{SBAR:} \\\\\n\\textbf{Backend:} & Python \\\\")
     assert "\n}\\hfill\\vrule width 0.5pt\\hfill\\mainbody{b}" in out
     assert "\\textbf{Epic EHR} & \\textbf{SBAR} \\\\" in out and "\\textbf{Backend:} & Python" in out
+
+
+def test_summary_does_not_borrow_the_employers_field():
+    job = "Junior data analyst for our food delivery operations team. SQL and dashboards."
+    source = "Analysed bus GPS data in Python. Built a Power BI dashboard for bus delays."
+    out = style.drop_borrowed_field("Junior data analyst in food delivery operations. Analysed GPS data in Python.", source, job)
+    assert out == "Junior data analyst. Analysed GPS data in Python."
+    kept = "Data analyst with project work in bus delays, for a Power BI dashboard."
+    assert style.drop_borrowed_field(kept, source, job) == kept

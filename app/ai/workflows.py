@@ -31,8 +31,8 @@ BALANCED_MODEL = "gpt-4.1-mini"
 STRONG_MODEL = "gpt-4o"
 #   WRITER   suggestions: scored higher by the judge, invents less and is twice as fast as BALANCED
 WRITER_MODEL = "gpt-4.1"
-#   REVIEW   second pass over the assembled draft; the one step where the strongest model pays off
-REVIEW_MODEL = "gpt-5.4"
+#   REVIEW   second pass over the assembled draft; every change it makes is checked by code
+REVIEW_MODEL = "gpt-5.4-mini"
 #   JUDGE    a stronger, different model than the ones that write, so it does not grade its own work
 JUDGE_MODEL = "gpt-5.4"
 
@@ -683,7 +683,7 @@ Return JSON:
 {"lines": [{"text": "...", "why": "..."}], "ai_score": 0}""",
         variables={"sentences": 20_000},
         required=("sentences",),
-        model_config=_cfg(REVIEW_MODEL, 1_500, temperature=0.0, cache_ttl_seconds=_DAY, fallback_model=WRITER_MODEL),
+        model_config=_cfg(JUDGE_MODEL, 1_500, temperature=0.0, cache_ttl_seconds=_DAY, fallback_model=WRITER_MODEL),
         output_schema={"type": "json", "required": ["ai_score"]},
     ),
     WorkflowSpec(
