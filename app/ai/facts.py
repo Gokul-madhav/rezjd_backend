@@ -121,7 +121,7 @@ def tex_escape(text: str) -> str:
 def _grade(line: Line) -> Optional[str]:
     """The lost figure with its label ("CGPA 8.4", "86%"), when it is a grade."""
     figures = {n for n in line.lost if n[0].isdigit()}
-    if line.section != "education" or len(figures) != 1:
+    if line.section != "education" or not figures:
         return None
     for match in _GRADE.finditer(line.text):
         if _numbers(match.group(0)) >= figures and re.search(r"[%/A-Za-z.]", match.group(0)):

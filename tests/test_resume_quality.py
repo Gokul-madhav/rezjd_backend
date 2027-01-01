@@ -79,7 +79,8 @@ def test_projects_move_and_leave():
     assert order == ["Research", "CallDesk", "FindIt"] and "900 leaf" not in out and "Longformer" in out
     assert item.validation.status == "needs_confirmation"  # "accept all" never drops a project
     item, _, out = apply("Remove", original="• Worked on call reports.")
-    assert "call reports" not in out and item.validation.status == "verified"
+    assert "call reports" not in out
+    assert item.validation.status == "needs_confirmation" and item.target.startswith("CallDesk")  # never silent
 
 
 def test_leaving_out_needs_enough_other_projects():

@@ -269,7 +269,7 @@ SECTIONS: use \section*{Title} for each section (Professional Summary, Work Hist
 SUMMARY: a concise 2-4 sentence paragraph — no bullets.
 WORK HISTORY: for each role: \jobhead{Title}{MM/YYYY to MM/YYYY or Current}\par Company -- City, State, then \begin{itemize}[leftmargin=15pt,itemsep=1pt] with 4-6 achievement bullets per role. Separate roles with \vspace{4pt}.
 SKILLS: two-column layout: \begin{multicols}{2}\begin{itemize}[leftmargin=15pt,itemsep=1pt] ... \end{itemize}\columnbreak\begin{itemize}[leftmargin=15pt,itemsep=1pt] ... \end{itemize}\end{multicols}.
-EDUCATION: \textbf{Degree}\par Institution -- City, State\par Graduated: Month Year, and CGPA or percentage if the resume gives one.
+EDUCATION: \textbf{Degree}\par Institution -- City, State\par Date range exactly as the resume gives it (2020 to 2024), and CGPA or percentage if the resume gives one.
 CERTIFICATIONS: \textbf{Cert Name}\par Issuing Body, with \vspace{2pt} between entries.
 IMPORTANT: Include ALL sections from the user's resume. Escape special LaTeX chars in content. Omit a section the resume does not have."""
 
@@ -324,7 +324,7 @@ T8_PREAMBLE = r"""\documentclass[letterpaper,10pt]{article}
 \newcommand{\jobblock}[3]{\textbf{\large #1}\par #2\ifblank{#3}{}{\hspace{5pt}\faMapMarker*\ #3}}"""
 
 T8_INSTRUCTIONS = r"""HEADER: centered large name in navy color: {\fontsize{30}{34}\selectfont\color{navy} FULL NAME}, then {\Large Job title}, then \vspace{8pt}.
-CONTACT BAR: \contactbar{email}{phone}{city, country} — produces a navy bar with gold icons.
+CONTACT BAR: \contactbar{email, then the LinkedIn and GitHub links if the resume has them}{phone}{city, country} — produces a navy bar with gold icons.
 SECTIONS: use \section*{Title} for each section (Summary, Skills, Work Experience, Education, Certifications and Training, Achievements).
 SUMMARY: \begin{itemize}[leftmargin=18pt,itemsep=3pt] with 2-3 strong bullet points summarising the candidate.
 SKILLS: plain comma-separated keywords — no bullets.

@@ -18,7 +18,10 @@ from typing import Iterable, Any, List, Optional
 from fastapi import HTTPException
 from openai import OpenAI
 
-from app.ai import ai_check, deterministic, facts as resume_facts, edits, fact_check, judge, style as wording
+from app.ai import (
+    ai_check, deterministic, edits, fact_check, facts as resume_facts, judge, requirements as job_requirements,
+    style as wording,
+)
 from app.ai.engine import AIContext, AITaskError, get_settings, run_task, strip_fences
 from app.config import OPENAI_API_KEY, OPENAI_MAX_RETRIES, OPENAI_TIMEOUT_SECONDS
 from app.models import (
@@ -132,20 +135,34 @@ def analyze_resume_jd(
 
     facts = deterministic.resume_facts(resume_text)
     coverage = deterministic.keyword_coverage(resume_text, jd_text)
+    job_lines = job_requirements.job_lines(jd_text)
     data = run_task(
         "resume_analysis",
         {
             "resume_text": resume_text,
             "job_description": jd_text,
+            "job_lines": "\n".join(f"{n}. {line}" for n, line in enumerate(job_lines, 1)),
+            "job_line_keys": ",\n".join(f'    "{n}": [item, ...]' for n in range(1, len(job_lines) + 1)),
             "deterministic_findings": deterministic.findings_block(facts, coverage),
             "score_guidance": _SCORE_GUIDANCE_OPTIMISED if is_rezjd_generated else _SCORE_GUIDANCE_DEFAULT,
         },
         ctx=ctx,
     ).data
 
-    breakdown = deterministic.aggregate_scores(data.get("ats"), data.get("match"), facts, coverage)
-    gaps = [str(g).strip()[:500] for g in data.get("gaps") or [] if str(g).strip()][:20]
-    gaps = deterministic.drop_false_gaps(gaps, resume_text)
+    # The model names the requirements; code looks each one up in the resume.
+    required = job_requirements.check(data.get("requirements"), resume_text, jd_text)
+    checked = job_requirements.usable(required)
+    breakdown = deterministic.aggregate_scores(
+        data.get("ats"), data.get("match"), facts, coverage, required if checked else None, resume_text)
+    if checked:
+        gaps = job_requirements.gaps(required)[:20]
+        named = [r for r in required if r["kind"] in job_requirements.HARD_KINDS + job_requirements.SOFT_KINDS]
+        matched = [r["name"] for r in named if r["status"] != "absent"]
+        missing = [r["name"] for r in named if r["status"] == "absent"]
+        coverage = {**coverage, "matched": matched, "missing": missing, "coverage": round(len(matched) / len(named), 3)}
+    else:  # an administrator's own prompt, or a list too thin to rely on
+        gaps = [str(g).strip()[:500] for g in data.get("gaps") or [] if str(g).strip()][:20]
+        gaps = deterministic.drop_false_gaps(gaps, resume_text)
     if not gaps:
         gaps = ["No specific gaps were identified against this job description."]
     issues = deterministic.formatting_issues(facts)
@@ -160,7 +177,8 @@ def analyze_resume_jd(
         gaps=gaps,
         resume_summary=str(data.get("resume_summary") or "")[:8000],
         jd_summary=str(data.get("jd_summary") or "")[:8000],
-        breakdown={k: breakdown[k] for k in ("ats", "match", "ats_max", "match_max", "measured")},
+        breakdown={k: breakdown[k] for k in ("ats", "match", "ats_max", "match_max", "measured", "requirements")
+                   if k in breakdown},
         matched_skills=coverage["matched"][:80],
         missing_skills=coverage["missing"][:80],
         keyword_coverage=coverage["coverage"],
@@ -199,14 +217,17 @@ def generate_questions(
     entries = edits.resume_entries(resume_text)
     details: list[QuestionDetail] = []
     weak: list[QuestionDetail] = []
+    order: dict[int, list[int]] = {}  # question -> numbers of the gaps it is about
     for item in data.get("questions") or []:
         if isinstance(item, dict):
             text = str(item.get("question") or "").strip()
             why = str(item.get("why") or "").strip()
             optional = bool(item.get("optional", False))
             about = str(item.get("about") or "")
+            closes = [n for n in (_as_int(i, 0) for i in item.get("gap_indices") or [] if not isinstance(i, (list, dict)))
+                      if 1 <= n <= len(gaps)] if isinstance(item.get("gap_indices"), list) else []
         else:
-            text, why, optional, about = str(item).strip(), "", False, ""
+            text, why, optional, about, closes = str(item).strip(), "", False, "", []
         if text:
             text = wording.plain_question(text)
             entry = edits.resolve_entry(about, entries) or edits.entry_named_in(text, entries)
@@ -215,12 +236,27 @@ def generate_questions(
             if any(wording.same_question(text, d.question) for d in details + weak):
                 continue
             detail = QuestionDetail(question=text[:1000], why=why[:600], optional=optional,
-                                    about=entry.title if entry else None)
+                                    about=entry.title if entry else None,
+                                    gap=" and ".join(filter(None, (job_requirements.gap_name(gaps[n - 1]) for n in closes[:2])))[:300] or None)
+            if closes:
+                detail.optional = all("(nice to have)" in gaps[n - 1] for n in closes) if job_requirements.gap_name(
+                    gaps[closes[0] - 1]) else optional
+            order[id(detail)] = closes
             # A figure the resume does not have would put words in the candidate's mouth.
             invented = fact_check._numbers(text) - fact_check._numbers(resume_text + " " + " ".join(gaps))
             (weak if invented or wording.weak_question(text) else details).append(detail)
     # A weak question is only better than having almost none.
-    details = (details + weak[:max(0, 3 - len(details))])[:max_questions]
+    details = details + weak[:max(0, 3 - len(details))]
+    # Every gap an answer can close gets its question, in the order of the gaps.
+    covered = {n for d in details for n in order.get(id(d), [])}
+    for n, gap in enumerate(gaps, 1):
+        if n not in covered and job_requirements.askable(gap):
+            extra = QuestionDetail(question=job_requirements.plain_question(gap), why="This job asks for it, and your resume does not show it.",
+                                   optional="(nice to have)" in gap, gap=job_requirements.gap_name(gap))
+            order[id(extra)] = [n]
+            details.append(extra)
+    details.sort(key=lambda d: min(order.get(id(d)) or [len(gaps) + 1]))
+    details = details[:max_questions]
     if not details:
         raise AITaskError("Question generation returned no questions.", "invalid_output")
     return QuestionsResponse(questions=[d.question for d in details], details=details)
@@ -300,10 +336,13 @@ def _one_point_each(raw_items: list[Any]) -> list[Any]:
 
 def build_suggestions(
     raw_items: list[Any], *, resume_text: str, source_text: str, limit: int,
-    jd_text: str = "", answers: str = "",
+    jd_text: str = "", answers: str = "", requirements: Iterable[dict[str, Any]] = (),
 ) -> list[Suggestion]:
     """Turn raw model items into validated suggestions (drops unusable ones)."""
     entries = edits.resume_entries(resume_text)
+    requirements = list(requirements or [])
+    unproven = job_requirements.unproven(requirements, source_text)
+    told = answers or (source_text[len(resume_text):] if source_text.startswith(resume_text) else source_text)
     weak_texts = [w["text"].casefold() for w in deterministic.resume_facts(resume_text)["weak_openers"]]
     summary = edits.summary_text(resume_text)
     has_summary_item = False
@@ -339,6 +378,32 @@ def build_suggestions(
             # New facts merged into an existing bullet replace that bullet.
             kind = "rewrite" if fact_check.original_is_from_resume(original, resume_text) else kind
             original = original if kind == "rewrite" else None
+        place, place_entry = edits.place_of(original, resume_text) if original else (None, None)
+        if place and not (kind != "structure" and edits.section_key(section) == "summary"):
+            section = place  # where the line really stands, whatever the model called it
+        if kind == "rewrite" and place == "Skills":
+            # Rewriting the list could drop skills unnoticed; only what is new is offered.
+            label, colon, rest = text.partition(":")
+            kind, original, target, text = "addition", None, label if colon else target, rest if colon else text
+        elif kind == "rewrite" and place in ("Education", "Certifications"):
+            continue
+        elif kind == "rewrite" and place_entry and wording._stems(original) - wording._GENERIC \
+                and not wording._stems(original) & wording._stems(text):
+            # Another fact in its place would take the line out without saying so.
+            kind, original, target = "addition", None, place_entry.title
+        if kind == "structure" and original and (
+                place in ("Summary", "Education", "Certifications", "Skills")
+                or summary and re.sub(r"\s+", " ", original).endswith(summary) or job_requirements.asked_for(original, requirements)):
+            continue
+        if original and place_entry and edits.is_fragment(original, resume_text):
+            continue
+        if kind == "structure" and original and place_entry and edits.names_something(original):
+            continue  # it may be thin, but it names real work; a rewrite can help, a cut cannot
+        if kind == "structure" and original and place_entry:
+            block = resume_text.splitlines()[place_entry.start + 1:place_entry.end]
+            gone = sum(1 for s in out if s.type == "structure" and s.original and s.target == place_entry.title)
+            if sum(1 for line in block if edits._strip_bullet(line.strip())[0]) - gone <= 1:
+                continue  # a job or project needs something under its heading
         # One line of the resume gets one change; a second could not be applied.
         plain = re.sub(r"\W+", " ", original or "").casefold().strip()
         if plain and any(plain in other or other in plain for other in changed):
@@ -352,18 +417,31 @@ def build_suggestions(
                 continue
         is_summary = kind != "structure" and edits.section_key(section) == "summary"
         if is_summary:
-            text = wording.drop_borrowed_field(text, source_text, jd_text)
+            text = re.sub(r"^([\w /&-]{3,40}), (?=[a-z]+ing\b)", r"\1 ", text)
+            text = _own_title(wording.drop_borrowed_field(text, source_text, jd_text), source_text, jd_text, entries)
+        if kind != "structure" and not is_summary and len(PAST.findall(resume_text)) >= 2:
+            text = wording.past_tense(text)
         if kind == "rewrite" and not is_summary:
             low = original.casefold()
             weak = any(w[:80] in low or low in w for w in weak_texts)
+            known = " ".join([told, place_entry.title if place_entry else "", job_requirements.same_thing(original, requirements)])
+            text = _without_padding(original, text, known)
+            if text is None:
+                continue
+            if re.match(r"(?:Made|Built|Created|Wrote|Developed|Designed)\b", original) and \
+                    re.sub(r"\W+", " ", original).casefold().split()[1:] == re.sub(r"\W+", " ", text).casefold().split()[1:]:
+                continue  # "Made a demo" -> "Built a demo"
             if wording.rewrite_problem(original, text, jd_text=jd_text, answers=answers, weak_opener=weak):
                 continue
+            parts = [p for p in text.splitlines() if p.strip()]
+            if len(parts) > 1 and (len(text.split()) < 16 or min(len(p.split()) for p in parts) < 5):
+                continue  # one short line cut in two says no more than before
         if kind == "addition" and wording.is_skill_list(text):
             section = "Skills"
         if kind == "addition" and edits.section_key(section) == "skills":
             target = edits.skill_category(target, resume_text)
             text = ", ".join(s.strip(" .") for s in text.split(",")
-                             if s.strip(" .") and wording.is_backed(s, source_text) and not re.search(rf"(?<![\w]){re.escape(s.strip(' .'))}(?![\w])", skills_text, re.I))
+                             if s.strip(" .") and wording.is_backed(s, resume_text + "\n" + told) and not re.search(rf"(?<![\w]){re.escape(s.strip(' .'))}(?![\w])", skills_text, re.I))
             if not text:
                 continue
         if kind != "structure" and not is_summary and edits.section_key(section) != "skills" \
@@ -377,6 +455,9 @@ def build_suggestions(
             target = entry.title if entry else None
             if entry:
                 section = "Projects" if entry.section == "projects" else "Experience"
+            if entry and len((wording._stems(text) - wording._GENERIC) & wording._stems(told)) < 2 \
+                    and not fact_check._numbers(text) & fact_check._numbers(told):
+                continue  # nobody said this work was done in this job
             if any(len(wording._stems(text) & line) >= 0.75 * max(1, len(wording._stems(text))) for line in bullets):
                 continue  # the resume already says this
             unplaced = entry is None and bool(entries) and edits.section_key(section) in edits.ENTRY_SECTIONS
@@ -386,18 +467,36 @@ def build_suggestions(
             suggestion_type="addition" if is_summary else kind, original=original, suggested=text,
             source_text=source_text, needs_info=needs_info,
         )
+        if kind == "rewrite" and not is_summary and verdict["status"] == "needs_confirmation" and not needs_info and "\n" not in text:
+            # "... for production systems": without the claim at the end the line may simply be right.
+            shorter = _TAIL.sub("", text.rstrip(" .")) + "."
+            if shorter.rstrip(".") != text.rstrip(" .") and not wording.rewrite_problem(
+                    original, shorter, jd_text=jd_text, answers=answers, weak_opener=weak):
+                again = fact_check.check_suggestion(suggestion_type=kind, original=original, suggested=shorter, source_text=source_text)
+                if again["status"] == "verified":
+                    text, verdict = shorter, again
         if is_summary and verdict["status"] != "verified":
             # One job term nobody proved ("D2C") must not cost the whole summary.
             trimmed = text
             for term in fact_check.unproven_terms(jd_text, source_text):
                 trimmed = re.sub(rf"\b{re.escape(term)}\s+(?=\w)", "", trimmed)
-            if trimmed != text:
+            broken = re.search(r"\b(?:and|or|with|in|of|for)\s+(?:and|or|with|in|of|for)\b|,\s*(?:and\s*)?[,.]|\b(?:and|or|with)\s*[,.]", trimmed)
+            if trimmed != text and not broken:
                 again = fact_check.check_suggestion(suggestion_type="addition", original=original, suggested=trimmed,
                                                     source_text=source_text, needs_info=needs_info)
                 if again["status"] == "verified":
                     text, verdict = trimmed, again
+        if is_summary and verdict["status"] != "rejected":
+            text, verdict = _without_borrowed(text, verdict, source_text, jd_text)
         if verdict["status"] == "rejected":
             continue
+        claimed = [] if kind == "structure" else [
+            name for name in job_requirements.claimed_without_proof(text, unproven)
+            if name.casefold() not in (original or "").casefold()]
+        if claimed:
+            verdict["status"] = "needs_confirmation"
+            verdict["flags"].append({"code": "job_term_unproven", "values": claimed[:5]})
+            verdict["messages"].append(fact_check._FLAG_MESSAGES["job_term_unproven"])
         if unplaced:
             verdict["status"] = "needs_confirmation"
             verdict["flags"].append({"code": "placement_unclear", "values": []})
@@ -408,6 +507,8 @@ def build_suggestions(
         if leaves_out:  # never part of "accept all": the user decides
             verdict = {"status": "needs_confirmation", "flags": [{"code": "leaves_out_entry", "values": []}],
                        "messages": [fact_check._FLAG_MESSAGES["leaves_out_entry"]]}
+        elif kind == "structure" and original:
+            verdict = _removal_verdict()
         key = text.casefold()
         words = wording._stems(text)
         if key in seen or (kind == "addition" and len(words) >= 5 and any(
@@ -423,7 +524,8 @@ def build_suggestions(
         out.append(Suggestion(
             id=str(uuid.uuid4()),
             section=section,
-            target=target if kind != "rewrite" else None,
+            # For a changed or removed line: the job or project it stands in, so the page can group by it.
+            target=(place_entry.title if place_entry else None) if original else target,
             original=original[:8000] if original else None,
             suggestion=text[:8000],
             reason=str(item.get("reason") or "").strip()[:2000],
@@ -439,19 +541,153 @@ def build_suggestions(
             validation=SuggestionValidation(**verdict),
             status="needs_clarification" if needs_info else "pending",
         ))
+    out = _one_skills_change(_one_line_per_fact(out, resume_text))
     # What the candidate told us comes first, then by impact.
     out.sort(key=lambda s: (s.type == "structure", s.type != "addition", _IMPACT_ORDER[s.impact]))
     return out[:limit]
 
 
+PAST = re.compile(r"(?m)^\s*[•●▪◦*–-]\s+(?:[A-Z][a-z]+ed|Built|Wrote|Ran|Made|Led|Cut|Set)\b")
+_TAIL = re.compile(r",?\s+(?:by\s+|while\s+)?[a-z]+ing\b[^,;]*$|,?\s+(?:with|for|to)\s+[^,;]*$")
+
+
+def _without_padding(original: str, text: str, known: str) -> Optional[str]:
+    """The rewrite without detail nobody gave for this line, or None when it has nothing else to offer.
+
+    "Helped during audit" -> "Helped during audit by preparing supporting documents" sounds likely and is a guess.
+    """
+    allowed = wording._stems(original) | wording._stems(known) | wording._GENERIC
+
+    def guessed(candidate: str) -> int:
+        # The first word of a line is its verb; choosing a better one is the point of a rewrite.
+        return len(set().union(*(wording._stems(" ".join(line.split()[1:])) for line in candidate.splitlines()), set()) - allowed)
+
+    if guessed(text) < 2:
+        return text
+    shorter = _TAIL.sub("", text.rstrip(" .")) + "."
+    return shorter if "\n" not in text and len(shorter.split()) >= 4 and guessed(shorter) < 2 else None
+
+
+def _without_borrowed(text: str, verdict: dict[str, Any], source_text: str, jd_text: str) -> tuple[str, dict[str, Any]]:
+    """A summary without the sentences that only repeat the job post; flagged when too little would be left."""
+    if not wording.borrowed_phrases(text, source_text, jd_text):
+        return text, verdict
+    for phrase in wording.borrowed_phrases(text, source_text, jd_text):  # "... and content for a consumer brand."
+        text = re.sub(rf"\s+(?:for|in|at|with|on|across)\s+(?:an?\s+|the\s+)?{re.escape(phrase)}s?(?=[,.]|\s+with\b)", "", text, flags=re.I)
+    if not wording.borrowed_phrases(text, source_text, jd_text):
+        return text, verdict
+    sentences = re.split(r"(?<=[.])\s+(?=[A-Z])", text)
+    kept = " ".join(s for s in sentences if not wording.borrowed_phrases(s, source_text, jd_text))
+    if len(kept.split()) >= 25:
+        again = fact_check.check_suggestion(suggestion_type="addition", original=None, suggested=kept, source_text=source_text)
+        if again["status"] == "verified":
+            return kept, again
+    return text, {
+        "status": "needs_confirmation",
+        "flags": verdict["flags"] + [{"code": "borrowed_phrase", "values": wording.borrowed_phrases(text, source_text, jd_text)[:4]}],
+        "messages": verdict["messages"] + [fact_check._FLAG_MESSAGES["borrowed_phrase"]]}
+
+
+def _removal_verdict() -> dict[str, Any]:
+    """A removal is always the candidate's own decision, never part of "accept all"."""
+    return {"status": "needs_confirmation", "flags": [{"code": "removes_line", "values": []}],
+            "messages": [fact_check._FLAG_MESSAGES["removes_line"]]}
+
+
+def _own_title(summary: str, source_text: str, jd_text: str, entries: list[Any]) -> str:
+    """The summary calls the candidate by the title they held, not by the title of the job post."""
+    first = next((line.strip() for line in jd_text.splitlines() if line.strip()), "")
+    wanted = re.split(r"\s+[-–—|(@]|,|:", first)[0].strip()
+    jobs = [e for e in entries if e.section == "experience"]
+    if not jobs:
+        return summary
+    def borrowed(match: re.Match[str]) -> str:
+        field = match.group(2).strip()
+        own = field.casefold() in source_text.casefold() or not wording._stems(field) <= wording._stems(jd_text)
+        return match.group(0) if own else match.group(1)
+
+    # "Software engineer for machine learning platforms": the employer's field, not the candidate's.
+    summary = re.sub(r"^((?:[\w/&-]+ ){1,4}?[\w/&-]+) (?:for|in|across) ((?:[\w&/-]+ ?){1,5}?)(?=\s+(?:with|who)\b|\s+\w+ing\b|[,.])",
+                     borrowed, summary, count=1)
+    held = re.split(r"\s+[-–—|(@]|,|\|", jobs[0].name)[0].strip()
+    if not 0 < len(held.split()) < 6 or not 1 < len(wanted.split()) < 6 or wanted.casefold() in source_text.casefold():
+        return summary
+    return re.sub(rf"^{re.escape(wanted)}\b", held, summary, count=1, flags=re.I)
+
+
+def _one_line_per_fact(items: list[Suggestion], resume_text: str) -> list[Suggestion]:
+    """"Filed GST returns every month" next to "Filed GSTR-1 and GSTR-3B every month, no late fee": the fuller
+    line takes the place of the thin one."""
+    def same(a: str, b: str) -> bool:
+        first, second = wording._stems(a), wording._stems(b)
+        if min(len(first), len(second)) < 4:
+            return False
+        # "GSTR-1", "300-question", "64%": two lines that share these are about the same thing.
+        figures = [set(re.findall(r"[\w.-]*\d[\w%-]*", value)) for value in (a, b)]
+        return len(first & second) >= (0.5 if len(figures[0] & figures[1]) >= 2 else 0.7) * min(len(first), len(second))
+
+    changed = [s for s in items if s.type == "rewrite" and s.target]
+    out = [s for s in items if s.type != "addition" or not any(
+        other.target == s.target and same(other.suggestion, s.suggestion) for other in changed)]
+    points = [s for s in out if s.type == "addition" and s.target]
+    twice = [b for n, b in enumerate(points) if any(a.target == b.target and same(a.suggestion, b.suggestion) for a in points[:n])]
+    out = [s for s in out if not any(s is b for b in twice)]
+    # "GST filing." left standing next to "Filed GSTR-1 and GSTR-3B every month": the new line replaces it.
+    touched = {re.sub(r"\W+", " ", s.original).casefold().strip() for s in items if s.original}
+    for text, fault in edits.lines_to_fix(resume_text):
+        said = wording._stems(text) - wording._GENERIC
+        if len(text.split()) > 3 or len(said) < 2 or re.sub(r"\W+", " ", text).casefold().strip() in touched:
+            continue
+        _, entry = edits.place_of(text, resume_text)
+        fuller = next((s for s in out if s.type == "addition" and entry and s.target == entry.title and all(
+            any(a[:3] == b[:3] for a in wording._stems(s.suggestion)) for b in said)), None)
+        if fuller is not None:
+            out[next(n for n, s in enumerate(out) if s is fuller)] = fuller.model_copy(update={"type": "rewrite", "original": text})
+    for thin in [s for s in items if s.type == "rewrite" and s.target and len(s.suggestion.split()) <= 7
+                 and not re.search(r"\d", s.suggestion)]:
+        said = wording._stems(thin.suggestion) - wording._GENERIC
+        fuller = next((s for s in out if s.type == "addition" and s.target == thin.target and said
+                       and len(said & wording._stems(s.suggestion)) >= 0.5 * len(said)), None)
+        if fuller is not None and wording.loses_facts(thin.original or "", fuller.suggestion) is False:
+            out[out.index(thin)] = fuller.model_copy(update={"type": "rewrite", "original": thin.original})
+            out = [s for s in out if s is not fuller]
+    return out
+
+
+def _one_skills_change(items: list[Suggestion]) -> list[Suggestion]:
+    """All new skills of a category are one decision."""
+    out: list[Suggestion] = []
+    for item in items:
+        first = next((s for s in out if s.type == "addition" and item.type == "addition" and s.target == item.target
+                      and edits.section_key(s.section) == edits.section_key(item.section) == "skills"), None)
+        if first is None:
+            out.append(item)
+            continue
+        have = {s.strip().casefold() for s in first.suggestion.split(",")}
+        new = [s.strip() for s in item.suggestion.split(",") if s.strip() and s.strip().casefold() not in have]
+        flags = first.validation.flags + [f for f in item.validation.flags if f not in first.validation.flags]
+        first.suggestion = ", ".join([first.suggestion, *new])
+        first.jd_keywords = list(dict.fromkeys([*first.jd_keywords, *item.jd_keywords]))[:12]
+        if flags:
+            first.validation = SuggestionValidation(
+                status="needs_confirmation", flags=flags,
+                messages=list(dict.fromkeys([*first.validation.messages, *item.validation.messages])))
+    return out
+
+
 def _unused_answers(answered: List[QAPair], suggestions: List[Suggestion]) -> List[QAPair]:
-    """Answers that state a fact no suggestion picked up."""
+    """Answers that state a fact no bullet picked up; standing in the summary alone is not enough."""
     used = [wording._stems(s.suggestion) for s in suggestions
             if s.type != "structure" and edits.section_key(s.section) != "summary"]
     unused = []
     for qa in answered:
         facts = wording._stems(wording.stated_facts(qa.answer))
-        if len(facts) >= 4 and not any(len(facts & text) >= min(4, len(facts) * 0.4) for text in used):
+        figures = wording._all_numbers(wording.stated_facts(qa.answer))
+        told = set().union(*(wording._all_numbers(s.suggestion) for s in suggestions
+                             if s.type != "structure" and edits.section_key(s.section) != "summary"), set())
+        if len(figures - told) >= 2:
+            unused.append(qa)
+        elif len(facts) >= 4 and not any(len(facts & text) >= min(4, len(facts) * 0.4) for text in used):
             unused.append(qa)
     return unused
 
@@ -464,7 +700,8 @@ def _unfixed_lines(resume_text: str, suggestions: List[Suggestion]) -> list[tupl
             if not any(squash(text) in done or done in squash(text) for done in touched)][:8]
 
 
-def _removals(resume_text: str, jd_text: str, suggestions: List[Suggestion]) -> list[Suggestion]:
+def _removals(resume_text: str, jd_text: str, suggestions: List[Suggestion],
+              requirements: Iterable[dict[str, Any]] = ()) -> list[Suggestion]:
     """Offer to cut bullets that still state nothing, where the entry keeps enough others."""
     entries, lines = edits.resume_entries(resume_text), resume_text.splitlines()
     kept = {}
@@ -477,17 +714,17 @@ def _removals(resume_text: str, jd_text: str, suggestions: List[Suggestion]) -> 
     out = []
     for text, fault in _unfixed_lines(resume_text, suggestions):
         entry = next((e for e in entries if text in re.sub(r"\s+", " ", " ".join(lines[e.start:e.end]))), None)
-        if entry is None or not fault.startswith("duty only") or kept[entry.title] <= 3:
+        if entry is None or edits.names_something(text) or not fault.startswith("duty only") or kept[entry.title] <= 3:
             continue
-        if len(wording._stems(text) & wording._stems(jd_text)) >= 2:
+        if (wording._stems(text) - wording._GENERIC) & wording._stems(jd_text) or job_requirements.asked_for(text, requirements):
             continue  # thin, but it is the only sign of something this job asks for
         kept[entry.title] -= 1
         out.append(Suggestion(
             id=str(uuid.uuid4()), section="Projects" if entry.section == "projects" else "Experience",
-            type="structure", original=text, suggestion=f'Remove this line: "{text}"', impact="low",
+            type="structure", original=text, suggestion=f'Remove this line: "{text}"', impact="low", target=entry.title,
             reason="It names a duty without any detail, and stronger lines around it say more. "
                    "Keep it if you can add a number or a result.",
-            category="redundancy", validation=SuggestionValidation(status="verified", flags=[], messages=[]),
+            category="redundancy", validation=SuggestionValidation(**_removal_verdict()),
         ))
     return out
 
@@ -514,13 +751,18 @@ def _review(suggestions: List[Suggestion], resume_text: str, jd_text: str, answe
     draft = _draft(resume_text, suggestions)
     todo = [*faults] + [f"{fault}: {text}" for text, fault in edits.lines_to_fix(draft)[:10]]
     todo += ai_check.lines_to_humanise(draft)
+    todo += [f"{'; '.join(s.validation.messages)} ({', '.join(str(v) for f in s.validation.flags for v in f.get('values', []))}): "
+             f"{s.suggestion}" for s in suggestions if s.type != "structure" and s.validation.status != "verified" and not s.needs_info][:8]
     todo += [f"answer not used yet: {qa.question} -> {qa.answer.strip()}" for qa in _unused_answers(answered, suggestions)]
     data = run_task("resume_review", {
         "draft_resume": draft,
         "job_description": jd_text,
         "candidate_material": checks["source_text"],
         "resume_entries": "\n".join(f"- {e.title}" for e in edits.resume_entries(resume_text)) or "None.",
-        "unproven_terms": ", ".join(fact_check.unproven_terms(jd_text, checks["source_text"])) or "None.",
+        "unproven_terms": ", ".join(dict.fromkeys([
+            *(r["name"] for r in job_requirements.unproven(checks.get("requirements"), checks["source_text"])),
+            *fact_check.unproven_terms(jd_text, checks["source_text"])])) or "None.",
+        "requirements": job_requirements.block(checks.get("requirements")) or "Not checked.",
         "must_fix": "\n".join(f"- {line}" for line in todo) or "None.",
     }, ctx=ctx).data
 
@@ -577,19 +819,21 @@ def _review(suggestions: List[Suggestion], resume_text: str, jd_text: str, answe
                           "target": str(name) if is_entry else None, "original": None if is_entry else str(name),
                           "suggestion": "leave out", "impact": "low",
                           "reason": "It says little for this job and takes space from the work that does."})
-    return build_suggestions(items + extra, **{**checks, "limit": checks["limit"] + 8}) or suggestions
+    return build_suggestions(items + extra, **{**checks, "limit": checks["limit"] + 4}) or suggestions
 
 
 def generate_suggestions(
-    resume_text: str, jd_text: str, qa_pairs: List[QAPair], ctx: Optional[AIContext] = None
+    resume_text: str, jd_text: str, qa_pairs: List[QAPair], ctx: Optional[AIContext] = None,
+    requirements: Iterable[dict[str, Any]] = (),
 ) -> SuggestionsResponse:
+    requirements = list(requirements or [])
     answered = [qa for qa in qa_pairs if qa.answer and len(qa.answer.strip()) > 3]
     qa_block = "\n\n".join(
         f"[Q{i + 1}] {qa.question}\n[A{i + 1}] {qa.answer.strip()}" for i, qa in enumerate(answered)
     ) or "The candidate did not answer any follow-up questions. Produce rewrites and structure suggestions only."
     facts = deterministic.resume_facts(resume_text)
     coverage = deterministic.keyword_coverage(resume_text, jd_text)
-    limit = max(4, min(30, _as_int(get_settings().get("generation", {}).get("max_suggestions"), 18)))
+    limit = max(4, min(30, _as_int(get_settings().get("generation", {}).get("max_suggestions"), 14)))
 
     entries = edits.resume_entries(resume_text)
     variables = {
@@ -598,6 +842,7 @@ def generate_suggestions(
         "job_description": jd_text,
         "qa_pairs": qa_block,
         "missing_skills": ", ".join(coverage["missing"]) or "None measured.",
+        "requirements": job_requirements.block(requirements) or "Not checked. Work them out from the job description.",
         "detected_issues": _detected_issues_block(facts, resume_text),
         "max_suggestions": limit,
     }
@@ -605,13 +850,19 @@ def generate_suggestions(
     # Only what the candidate says they did counts as evidence, not the tools
     # they say they have never used.
     stated = "\n".join(wording.stated_facts(qa.answer) for qa in answered)
-    checks = {"resume_text": resume_text, "source_text": resume_text + "\n" + stated,
-              "limit": limit, "jd_text": jd_text, "answers": stated}
+    checks = {"resume_text": resume_text,
+              "source_text": "\n".join([resume_text, stated, job_requirements.proven_names(requirements)]),
+              "limit": limit, "jd_text": jd_text, "answers": stated, "requirements": requirements}
     raw = list(result.data.get("suggestions") or [])
     suggestions = build_suggestions(raw, **checks)
 
     try:
         suggestions = _review(suggestions, resume_text, jd_text, answered, checks, ctx)
+        left = _unused_answers(answered, suggestions)
+        if left:  # the candidate took the time to write it; one more look, for these only
+            suggestions = _review(suggestions, resume_text, jd_text, answered, checks, ctx, [
+                f"Write a bullet under the job or project it belongs to, or put it into the thin line about the same work: "
+                f"{wording.stated_facts(qa.answer)}" for qa in left])
         for _ in range(JUDGE_ROUNDS):
             verdict = judge.judge_resume(_draft(resume_text, suggestions), jd_text, checks["source_text"], ctx)
             faults = verdict.fixable_faults()
@@ -620,7 +871,20 @@ def generate_suggestions(
             suggestions = _review(suggestions, resume_text, jd_text, answered, checks, ctx, faults)
     except AITaskError:
         logger.warning("The review pass failed; keeping the first draft")
-    suggestions += _removals(resume_text, jd_text, suggestions)
+    # A tool the candidate proved under another name ("GitHub Actions") is also named the way the job names it.
+    tools = job_requirements.proven_tools(requirements, resume_text + "\n" + stated, _draft(resume_text, suggestions))
+    if tools:
+        group = next((s.target for s in suggestions if s.type == "addition" and edits.section_key(s.section) == "skills"), None)
+        suggestions = _one_skills_change(suggestions + build_suggestions([{
+            "type": "addition", "section": "Skills", "target": group, "suggestion": ", ".join(tools), "impact": "high",
+            "jd_keywords": tools, "reason": "The job asks for these by name, and your material shows them."}],
+            **{**checks, "source_text": checks["source_text"] + "\n" + ", ".join(tools), "answers": stated + "\n" + ", ".join(tools)}))
+    for text, fault in _unfixed_lines(resume_text, suggestions):
+        if fault.startswith("too long") and (parts := edits.split_line(text)):
+            suggestions += build_suggestions([{
+                "type": "rewrite", "section": "Experience", "original": text, "suggestion": parts, "impact": "medium",
+                "category": "bullet_structure", "reason": "One point per line is easier to read. Nothing is taken out."}], **checks)
+    suggestions += _removals(resume_text, jd_text, suggestions, requirements)
     response = SuggestionsResponse(suggestions=suggestions, targets=[e.title for e in entries][:60])
     # Carried to the router for persistence; not part of the public schema.
     response._prompt = (result.prompt_version_id, result.prompt_label)
@@ -748,6 +1012,7 @@ def calculate_updated_scores(
             analysis_breakdown, resume_text, jd_text,
             [_final_text(s) for s in content],
             [s.original for s in content if s.original],
+            edits.apply_changes(resume_text, accepted_suggestions)[0],
         )
         if rescored is not None:
             return rescored

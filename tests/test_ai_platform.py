@@ -22,14 +22,18 @@ ANALYSIS_JSON = {
             "language": 9, "contact": 9},
     "match": {"hard_skills": 18, "domain": 9, "experience": 14, "seniority": 10, "industry": 6,
               "education": 9},
-    "gaps": ["No mention of Kubernetes", "No AWS experience shown"],
+    "requirements": {
+        "1": [{"requirement": "Python", "terms": ["Python"], "kind": "tool", "evidence": "x", "status": "shown"}],
+        "2": [{"requirement": "Docker, Kubernetes and CI/CD", "terms": ["Docker", "Kubernetes", "CI/CD"], "kind": "tool"}],
+        "3": [{"requirement": "AWS", "terms": ["AWS"], "kind": "tool", "must": True, "status": "shown"}],
+    },
     "formatting_issues": [],
     "resume_summary": "Backend engineer with Python experience.",
     "jd_summary": "Backend role on an ML platform team.",
 }
 QUESTIONS_JSON = {"questions": [
     {"question": "Have you used Kubernetes?", "why": "The role requires it.", "optional": False, "gap_indices": [1]},
-    {"question": "Any AWS exposure?", "why": "Preferred skill.", "optional": True, "gap_indices": [2]},
+    {"question": "Any AWS exposure?", "why": "Preferred skill.", "optional": True, "gap_indices": [9]},
 ]}
 SUGGESTIONS_JSON = {"suggestions": [
     {"type": "rewrite", "section": "Experience", "category": "action_verb", "style": "concise",
@@ -385,7 +389,10 @@ def test_full_flow_call_count_and_models(db_session, fake_model):
     assert analysis.ats_score == sum(analysis.breakdown["ats"].values())
     assert "Kubernetes" in analysis.missing_skills and analysis.sections_missing == []
     questions = gpt_service.generate_questions(analysis.gaps, RESUME, JD, ctx)
-    assert questions.details[1].optional is True and questions.details[0].why
+    aws = next(d for d in questions.details if d.question == "Any AWS exposure?")
+    assert aws.optional is True and questions.details[0].why
+    # Every gap gets a question, in the order of the gaps; the model only asked about Kubernetes.
+    assert questions.details[0].gap == "Kubernetes" and "CI/CD" in [d.gap for d in questions.details]
     suggestions = gpt_service.generate_suggestions(
         RESUME, JD, [QAPair(question=questions.questions[0], answer="No, I have not used it.")], ctx)
     accepted = [s.model_copy(update={"status": "accepted"}) for s in suggestions.suggestions if s.type == "rewrite"][:1]
@@ -407,9 +414,9 @@ def test_suggestions_are_fact_checked_and_never_pre_accepted(db_session, fake_mo
     assert "Something else entirely." not in by_text  # "original" was not from the resume
     faithful = by_text["Developed a machine learning model to detect diseases from medical images."]
     assert faithful.type == "rewrite" and faithful.validation.status == "verified"
-    invented = next(s for s in result.suggestions if "45%" in s.suggestion)
-    assert invented.validation.status == "needs_confirmation"
-    assert any(s.type == "structure" for s in result.suggestions)
+    # Invented detail is not offered at all, and a removal is never part of "accept all".
+    assert not any("45%" in s.suggestion for s in result.suggestions)
+    assert all(s.validation.status == "needs_confirmation" for s in result.suggestions if s.type == "structure" and s.original)
 
 
 def test_accepted_block_distinguishes_replace_add_and_uses_edits(fake_model):

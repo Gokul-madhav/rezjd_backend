@@ -31,11 +31,13 @@ _STOP = {
 # Phrases that assert a fact about scope, ownership or status. Each is only
 # acceptable when the source material supports it (any listed evidence word).
 _CLAIMS: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = [
-    ("leadership", re.compile(r"\b(led|lead|leading|headed|managed|managing|supervised|mentored|directed|spearheaded)\b", re.I),
+    ("leadership", re.compile(r"\b(led|lead|leading|headed|supervised|mentored|directed|spearheaded"
+                              # Managing invoices is a duty; managing people is a claim.
+                              r"|manag(?:ed|ing)(?=[^.\n]{0,40}\b(?:teams?|staff|people|interns?|engineers?|executives?|departments?|members|employees)\b))\b", re.I),
      ("led", "lead", "leading", "headed", "managed", "managing", "manager", "supervised", "mentored",
       "directed", "spearheaded", "team lead")),
-    ("sole_ownership", re.compile(r"\b(single-handedly|independently|solely|sole owner|owned end-to-end|end-to-end ownership)\b", re.I),
-     ("single-handedly", "independently", "solely", "sole", "on my own", "alone", "end-to-end", "end to end")),
+    ("sole_ownership", re.compile(r"\b(single-handedly|independently|solely|sole owner|owned|took ownership|end-to-end ownership)\b", re.I),
+     ("owned", "owner", "in charge", "single-handedly", "independently", "solely", "sole", "on my own", "alone", "end-to-end", "end to end")),
     ("production", re.compile(r"\b(production|in prod|live system|at scale|enterprise-scale|large-scale)\b", re.I),
      ("production", "prod", "live", "at scale", "enterprise", "large-scale", "large scale")),
     ("deployment", re.compile(r"\b(deployed|deploying|shipped|launched|released|rolled out)\b", re.I),
@@ -48,6 +50,9 @@ _CLAIMS: list[tuple[str, re.Pattern[str], tuple[str, ...]]] = [
      ("revenue", "profit", "cost", "saved", "saving", "customer", "client", "user")),
 ]
 
+_HELPED = re.compile(r"\b(?:helped|helping|assisted|assisting|supported|participated|contributed|shadowed|involved in)\b", re.I)
+_SHARED = re.compile(r"\b(?:help\w*|assist\w*|support\w*|participat\w*|contribut\w*|shadow\w*|with the|alongside|as part of|took part)\b", re.I)
+
 _FLAG_MESSAGES = {
     "unsupported_number": "Contains a number that is not in your resume or answers",
     "unsupported_technology": "Mentions a technology that is not in your resume or answers",
@@ -55,6 +60,10 @@ _FLAG_MESSAGES = {
     "meaning_drift": "Wording moves a long way from the original sentence",
     "placement_unclear": "Choose which job or project this belongs to",
     "leaves_out_entry": "Leaves a whole project out of this version. Your original resume keeps it",
+    "removes_line": "Takes this line out of your resume. It stays unless you accept",
+    "role_upgraded": "Your resume says you helped with this. Accept only if you did it yourself",
+    "job_term_unproven": "Uses a term from the job post that your resume and answers do not show",
+    "borrowed_phrase": "Repeats the job post's own words about the company or the work. Check that they are true for you",
     "needs_user_information": "A stronger version needs a fact only you can supply",
 }
 
@@ -142,6 +151,9 @@ def check_suggestion(
             if match and not any(word in source_low for word in evidence):
                 flags.append({"code": "claim_requires_confirmation", "values": [name, match.group(0)]})
 
+        if suggestion_type == "rewrite" and original and _HELPED.search(original) and not _SHARED.search(suggested):
+            flags.append({"code": "role_upgraded", "values": [_HELPED.search(original).group(0)]})
+
         if suggestion_type == "rewrite" and original:
             before = {_stem(w) for w in _content_words(original)}
             after = {_stem(w) for w in _content_words(suggested)}
@@ -180,7 +192,12 @@ def original_is_from_resume(original: Optional[str], resume_text: str) -> bool:
 # Final validation of a generated resume
 # ---------------------------------------------------------------------------
 _TEX_COMMENT = re.compile(r"(?<!\\)%.*")
-_TEX_HREF = re.compile(r"\\href\{[^{}]*\}\{([^{}]*)\}")
+_TEX_HREF = re.compile(r"\\href\{[^{}]*\}\{((?:[^{}]|\{[^{}]*\})*)\}")
+# Sizes, colours and column widths set how the page looks; none of it is content.
+_TEX_LAYOUT = re.compile(
+    r"\\fontsize\{[^{}]*\}\{[^{}]*\}|\\(?:color|columncolor|rowcolor)(?:\[[^\]]*\])?\{[^{}]*\}|\\(?:textcolor|colorbox|raisebox|setlength|hspace|vspace|rule)\*?\{[^{}]*\}"
+    r"|\{\s*\d*\.?\d+\s*\\(?:textwidth|linewidth|columnwidth)\s*\}|[pmb]\{\s*\d*\.?\d+\s*\\(?:textwidth|linewidth|columnwidth)\s*\}"
+    r"|\{?\\dimexpr[^{}]*\}?|\d*\.\d+\\(?:height|depth|textwidth|linewidth)")
 _TEX_LENGTH = re.compile(r"-?\d+(?:\.\d+)?\s*(?:pt|em|ex|cm|mm|in|bp)\b")
 _TEX_COMMAND = re.compile(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?")
 _TEX_NOISE = re.compile(r"\\[^a-zA-Z]|[{}$&~^]|@\{[^}]*\}")
@@ -203,7 +220,7 @@ def _named_months(text: str, source_low: str) -> str:
 
 
 def _tex_plain(line: str) -> str:
-    line = _TEX_ENV.sub(" ", line)
+    line = _TEX_LAYOUT.sub(" ", _TEX_LAYOUT.sub(" ", _TEX_ENV.sub(" ", line)))
     line = _TEX_COMMENT.sub("", line)
     line = _TEX_HREF.sub(r"\1", line)
     line = _TEX_LENGTH.sub(" ", line)

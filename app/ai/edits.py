@@ -182,6 +182,14 @@ def lines_to_fix(resume_text: str) -> list[tuple[str, str]]:
     return found
 
 
+def split_line(text: str) -> Optional[str]:
+    """A long bullet that strings several jobs together, one job per line. The words stay the same."""
+    parts = [p.strip(" ,;.") for p in re.split(r"(?:,|;)?\s+and\s+(?:also\s+)?(?=[a-z]+(?:ed|ilt|ran|cut|ade|rote|ought)\b)", text)]
+    if len(parts) < 2 or min(len(p.split()) for p in parts) < 5:
+        return None
+    return "\n".join(p[:1].upper() + p[1:] + "." for p in parts)
+
+
 def only_internships(resume_text: str) -> bool:
     """The experience section has nothing but internships, and there are projects."""
     entries = resume_entries(resume_text)
@@ -275,6 +283,40 @@ def _section_start(lines: list[str], start: int) -> int:
 
 LEAVE_OUT = "leave_out"  # category of a structure change that drops its target from this version
 MOVE_LAST = "move_last"  # category of a structure change that puts its target at the end
+
+
+_SECTION_NAMES = {"summary": "Summary", "skills": "Skills", "experience": "Experience", "projects": "Projects",
+                  "education": "Education", "certifications": "Certifications", "publications": "Publications",
+                  "awards": "Achievements"}
+
+
+def place_of(line: str, resume_text: str) -> tuple[Optional[str], Optional[Entry]]:
+    """(section name, job or project) a line of the resume stands in."""
+    words = (line or "").split()
+    if not words:
+        return None, None
+    match = re.search(r"\s+".join(re.escape(w) for w in words), resume_text or "", re.I)
+    if not match:
+        return None, None
+    row = resume_text.count("\n", 0, match.start())
+    entry = next((e for e in resume_entries(resume_text) if e.start <= row < e.end), None)
+    key = next((k for k, s, e in reversed(_sections(resume_text.splitlines())) if s <= row < e), None)
+    return _SECTION_NAMES.get(key, key.title() if key else None), entry
+
+
+def is_fragment(part: str, resume_text: str) -> bool:
+    """A few words out of the middle of a line: putting a whole sentence in their place garbles the line."""
+    wanted = " ".join(part.split()).casefold()
+    for line in (resume_text or "").splitlines():
+        whole = " ".join(_strip_bullet(line.strip())[1].split())
+        if wanted in whole.casefold():
+            return len(wanted.split()) < 0.6 * len(whole.split())
+    return False
+
+
+def names_something(text: str) -> bool:
+    """A figure or a name ("Instagram", "Streamlit"): the line says something a reader could look for."""
+    return bool(re.search(r"\d", text) or re.search(r"(?<=[a-z,] )[A-Z]\w+", text))
 
 
 def reorganise(text: str, item: Any) -> Optional[str]:
@@ -429,6 +471,9 @@ def apply_changes(resume_text: str, accepted: Iterable[Any]) -> tuple[str, list[
 _LINK_TEXT = re.compile(r"(?:https?://)?(?:www\.)?((?:linkedin|github|gitlab)\.com/[\w./-]+|[\w-]+(?:\.[\w-]+)*\.(?:in|com|dev|io|me|org|net)(?:/[\w./-]*)?)", re.I)
 
 
+_MONTH_NAME = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(?=\s*['’]?\d)|\b(?:present|current)\b", re.I)
+
+
 def missing_content(latex: str, resume_text: str, *, limit: int = 12) -> list[str]:
     """Lines and contact links of the resume that the document left out.
 
@@ -454,7 +499,8 @@ def missing_content(latex: str, resume_text: str, *, limit: int = 12) -> list[st
     for key, start, end in marks:
         for line in lines[start:end]:
             _, text = _strip_bullet(line.strip())
-            words = {_stem(w) for w in _content_words(text)}
+            # "Jan 2024" may be printed as "01/2024".
+            words = {_stem(w) for w in _content_words(_MONTH_NAME.sub(" ", text))}
             if len(words) < 4:
                 continue
             # Wrapped lines and split headings may be spread over the document.
@@ -489,8 +535,10 @@ def placement_problems(latex: str, resume_text: str, accepted: Iterable[Any]) ->
     heads: dict[int, Entry] = {}
     for entry in entries:
         name = _tokens(entry.name)
+        # The whole heading decides between "AI Engineer" under the name and the job of that title.
+        whole = _tokens(entry.title) | name
         best = max(range(len(plain)), default=None,
-                   key=lambda i: (_overlap(name, _tokens(plain[i])), -len(_tokens(plain[i]))))
+                   key=lambda i: (_overlap(name, _tokens(plain[i])), _overlap(whole, _tokens(plain[i])), -len(_tokens(plain[i]))))
         if best is not None and _overlap(name, _tokens(plain[best])) >= 0.7:
             heads[best] = entry
 

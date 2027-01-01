@@ -183,6 +183,8 @@ async def generate_resume(
         latex_source=latex,
         updated_ats_score=scores["updated_ats_score"],
         updated_match_score=scores["updated_match_score"],
+        newly_covered=scores.get("newly_covered", []),
+        still_missing=scores.get("still_missing", []),
         resume_id=persisted.get("resume_id"),
         resume_version_id=persisted.get("resume_version_id"),
         version_number=persisted.get("version_number"),

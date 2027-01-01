@@ -10,6 +10,7 @@ import re
 from collections import Counter
 from typing import Any, Optional
 
+from app.ai import requirements as job_requirements
 from app.services.jobs.skills_vocab import extract_skills
 from app.services.resume_parser import _split_sections, _strip_bullet
 
@@ -95,6 +96,7 @@ def resume_facts(resume_text: str) -> dict[str, Any]:
         if len(line.split()) > 45 and not _strip_bullet(line)[0]
     ]
     return {
+        "experience_years": job_requirements.experience_years(resume_text or ""),
         "sections_present": [name for name in RESUME_SECTIONS if sections.get(name)],
         "sections_missing": [name for name in REQUIRED_SECTIONS if not sections.get(name)],
         "other_sections": [name for name in sections if name not in RESUME_SECTIONS],
@@ -206,6 +208,8 @@ def findings_block(facts: dict[str, Any], coverage: dict[str, Any]) -> str:
         f"{facts['quantified_count']} contain a number",
         "Date formats used: " + (", ".join(facts["date_styles"]) or "none detected"),
     ]
+    if facts.get("experience_years"):
+        lines.append(f"Experience, counted from the dated jobs: about {facts['experience_years']:g} years")
     if coverage["jd_skills"]:
         lines.append("Job skills found in resume: " + (", ".join(coverage["matched"]) or "none"))
         lines.append("Job skills NOT in resume: " + (", ".join(coverage["missing"]) or "none"))
@@ -238,8 +242,17 @@ def _measured_overrides(facts: dict[str, Any], coverage: dict[str, Any]) -> dict
     return overrides
 
 
+def _from_requirements(items: Any, resume_text: str) -> tuple[dict[str, int], dict[str, int]]:
+    """(ATS, match) rubric items that follow from the checked requirements."""
+    if not job_requirements.usable(items):
+        return {}, {}
+    shares = job_requirements.measure(items, resume_text)
+    ats = {"keywords": round(ATS_MAX["keywords"] * shares["keywords"])} if "keywords" in shares else {}
+    return ats, {key: round(MATCH_MAX[key] * shares[key]) for key in ("hard_skills", "domain") if key in shares}
+
+
 def aggregate_scores(model_ats: Any, model_match: Any, facts: dict[str, Any],
-                     coverage: dict[str, Any]) -> dict[str, Any]:
+                     coverage: dict[str, Any], requirements: Any = None, resume_text: str = "") -> dict[str, Any]:
     """Clamp the model's sub-scores, apply measured overrides, sum in code."""
     ats = {key: _clamp((model_ats or {}).get(key), maximum) for key, maximum in ATS_MAX.items()}
     match = {key: _clamp((model_match or {}).get(key), maximum) for key, maximum in MATCH_MAX.items()}
@@ -250,27 +263,39 @@ def aggregate_scores(model_ats: Any, model_match: Any, facts: dict[str, Any],
         # model's judgement covers skills the vocabulary does not know.
         measured_hard = MATCH_MAX["hard_skills"] * coverage["coverage"]
         match["hard_skills"] = _clamp(0.6 * measured_hard + 0.4 * match["hard_skills"], MATCH_MAX["hard_skills"])
+    from_job_ats, from_job_match = _from_requirements(requirements, resume_text)
+    if from_job_ats or from_job_match:
+        ats.update(from_job_ats)
+        match.update(from_job_match)
+        measured = {**measured, **from_job_ats}
+    if any(r["kind"] == "experience" and r["status"] == "shown" for r in requirements or []):
+        # The dated jobs cover the years asked for; a model that miscounted them cannot take that away.
+        match["experience"] = max(match["experience"], round(0.9 * MATCH_MAX["experience"]))
+        match["seniority"] = max(match["seniority"], round(0.5 * MATCH_MAX["seniority"]))
     return {
         "ats": ats,
         "match": match,
         "ats_max": dict(ATS_MAX),
         "match_max": dict(MATCH_MAX),
-        "measured": sorted(measured) + (["hard_skills"] if "keywords" in measured else []),
+        "measured": sorted(measured) + (sorted(from_job_match) or (["hard_skills"] if "keywords" in measured else [])),
         "ats_score": sum(ats.values()),
         "match_score": sum(match.values()),
+        **({"requirements": requirements} if from_job_ats or from_job_match else {}),
     }
 
 
 def rescore_with_changes(breakdown: dict[str, Any], resume_text: str, jd_text: str,
                          accepted_texts: list[str],
-                         replaced_texts: Optional[list[str]] = None) -> Optional[dict[str, int]]:
+                         replaced_texts: Optional[list[str]] = None,
+                         edited_resume: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Recompute scores after accepted suggestions without a model call.
 
     Only the rubric items that code measures move (keywords, quantified
     statements, section headings, contact, hard-skill coverage). Items that
     were the model's judgement are kept from the original analysis, so the
     updated score can never rise for reasons the accepted text does not show.
-    Returns ``None`` when the stored breakdown is unusable.
+    Returns ``None`` when the stored breakdown is unusable. ``edited_resume``
+    is the resume with the accepted changes in place, when the caller has it.
     """
     try:
         ats = {key: _clamp(breakdown["ats"][key], maximum) for key, maximum in ATS_MAX.items()}
@@ -278,11 +303,13 @@ def rescore_with_changes(breakdown: dict[str, Any], resume_text: str, jd_text: s
     except (KeyError, TypeError):
         return None
 
-    improved = resume_text or ""
-    for original in replaced_texts or []:
-        if original and original in improved:
-            improved = improved.replace(original, " ", 1)
-    improved = improved + "\n" + "\n".join(f"- {text}" for text in accepted_texts if text)
+    improved = edited_resume
+    if improved is None:
+        improved = resume_text or ""
+        for original in replaced_texts or []:
+            if original and original in improved:
+                improved = improved.replace(original, " ", 1)
+        improved = improved + "\n" + "\n".join(f"- {text}" for text in accepted_texts if text)
 
     before_cov = keyword_coverage(resume_text, jd_text)
     after_cov = keyword_coverage(improved, jd_text)
@@ -296,4 +323,17 @@ def rescore_with_changes(breakdown: dict[str, Any], resume_text: str, jd_text: s
             and len(after_cov["jd_skills"]) >= MIN_JD_SKILLS_FOR_COVERAGE):
         gain = 0.6 * MATCH_MAX["hard_skills"] * (after_cov["coverage"] - before_cov["coverage"])
         match["hard_skills"] = _clamp(match["hard_skills"] + max(0.0, gain), MATCH_MAX["hard_skills"])
-    return {"updated_ats_score": sum(ats.values()), "updated_match_score": sum(match.values())}
+    result: dict[str, Any] = {}
+    stored = breakdown.get("requirements")
+    if job_requirements.usable(stored):
+        after_rows = job_requirements.after_edits(stored, resume_text, improved)
+        ats_now, match_now = _from_requirements(after_rows, improved)
+        ats.update({key: max(_clamp(breakdown["ats"][key], ATS_MAX[key]), value) for key, value in ats_now.items()})
+        match.update({key: max(_clamp(breakdown["match"][key], MATCH_MAX[key]), value)
+                      for key, value in match_now.items()})
+        was = {row["name"]: row["status"] for row in stored if isinstance(row, dict) and row.get("name")}
+        result = {
+            "newly_covered": [r["name"] for r in after_rows if r["status"] == "shown" and was.get(r["name"]) != "shown"],
+            "still_missing": [r["name"] for r in after_rows if r["status"] == "absent" and r.get("must")],
+        }
+    return {"updated_ats_score": sum(ats.values()), "updated_match_score": sum(match.values()), **result}

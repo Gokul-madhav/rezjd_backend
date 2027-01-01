@@ -57,6 +57,7 @@ async def get_suggestions(
             payload.jd_text,
             payload.qa_pairs,
             AIContext(uid=user.uid, workflow_id=batch_id),
+            payload.requirements,
         )
     except HTTPException:
         raise

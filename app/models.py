@@ -72,6 +72,8 @@ class QuestionDetail(BaseModel):
     # Heading of the job or project the question is about, when it is about one.
     about: Optional[str] = Field(default=None, max_length=300)
     optional: bool = False
+    # The gap this question is meant to close, by its short name.
+    gap: Optional[str] = Field(default=None, max_length=300)
 
 
 class QuestionsResponse(BaseModel):
@@ -93,6 +95,8 @@ class SuggestionsRequest(BaseModel):
     qa_pairs: List[QAPair] = Field(default_factory=list, max_length=20)
     operation_id: Optional[str] = Field(default=None, pattern=_OPERATION_RE)
     resume_id: Optional[UUID] = None
+    # breakdown.requirements from /analyze: what the job asks for, already checked.
+    requirements: List[Dict[str, Any]] = Field(default_factory=list, max_length=40)
 
 
 class SuggestionValidation(BaseModel):
@@ -210,6 +214,9 @@ class GenerateResumeResponse(BaseModel):
     # Statements in the generated resume that could not be traced to the
     # user's resume or an approved suggestion, so the user can check them.
     integrity_warnings: List[str] = Field(default_factory=list)
+    # Why the match score moved, and what still holds it back.
+    newly_covered: List[str] = Field(default_factory=list)
+    still_missing: List[str] = Field(default_factory=list)
 
 
 class CompileResumeRequest(BaseModel):

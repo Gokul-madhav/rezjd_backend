@@ -19,7 +19,7 @@ from typing import Any, Optional
 from app.ai.style import STYLE_RULES
 
 # Bump when a built-in prompt changes so caches keyed on it are invalidated.
-BUILTIN_VERSION = 4
+BUILTIN_VERSION = 5
 BUILTIN_LABEL = f"builtin-{BUILTIN_VERSION}"
 
 # Routing tiers. Chosen from measured runs (docs/TRANSFORMATION.md, "AI cost"):
@@ -108,15 +108,16 @@ Return JSON:
         name="ATS & Job Match Analyzer",
         group="ATS analysis",
         description=(
-            "One combined call: rubric sub-scores for ATS readiness and job match, the gap list, "
-            "and both summaries. Sub-scores are summed in Python; keyword coverage, contact "
-            "details and section completeness are measured deterministically and passed in."
+            "One combined call: the job's requirements one by one, rubric sub-scores for ATS readiness "
+            "and job match, and both summaries. Code checks every requirement against the resume and "
+            "derives the gaps, the keyword and skill scores and the totals from that."
         ),
         system_prompt=(
-            "You are a strict, senior ATS evaluator and resume coach. You score with ruthless "
+            "You are a strict, senior ATS evaluator and resume coach. You read a job description line by line, "
+            "then look for each requirement in the resume before you judge it. You score with ruthless "
             "honesty and never inflate scores. Respond ONLY with a JSON object matching the schema."
         ),
-        user_prompt_template="""Score the resume against the job description using the rubric below.
+        user_prompt_template="""Compare the resume with the job description: first the requirements one by one, then the rubric.
 
 === RESUME ===
 {{resume_text}}
@@ -129,7 +130,42 @@ Return JSON:
 
 {{score_guidance}}
 
-RUBRIC - give each item an integer inside its range. Do NOT add them up; code does that.
+=== THE JOB, LINE BY LINE ===
+{{job_lines}}
+
+STEP 1 - REQUIREMENTS. Take the numbered lines above one after the other, duties as well as requirements, and
+list every thing each line asks for, under the number of that line. Every number needs at least one item, most
+need two or three. Only a line that asks for nothing at all (about the company, perks) gets []. Do this before scoring.
+- One thing per item. "Hands-on with Docker, Kubernetes and CI/CD" is three items: "Docker", "Kubernetes", "CI/CD".
+  Only where the job accepts either one ("FastAPI or Django") make it one item, with both in "terms".
+- Name a thing once, at the first line that asks for it. "Experience with <tool>" is kind "tool", not "experience".
+- "requirement": its short name in the job's own words, 1 to 5 words ("Kubernetes", "month-end closing").
+- "terms": 3 to 6 ways a resume would name it. First the job's exact word or phrase. Then, for a tool: its
+  abbreviation, full form and the products that are part of it ("CI/CD": "GitHub Actions", "Jenkins"; "AWS": "EC2",
+  "S3"). For a skill or duty: the short phrases and tools that prove someone did it ("LLM applications": "chatbot",
+  "RAG pipeline", "LangChain"; "evaluate model outputs": "test set", "RAGAS", "wrong answers"; "prompt
+  engineering": "prompt templates"; "vendor invoices": "supplier bills", "purchase entries"; "copywriting": "wrote
+  copy", "captions", "blog posts"). Never a broader word ("marketing", "software", "data", "reports") and never a
+  different tool that does the same job (Azure is not AWS, Instagram is not Meta Ads).
+- "kind": "tool" (a named product, language or platform), "skill" (a method or technique), "duty" (work to be done),
+  "knowledge" (a field to know), "soft", "experience" (years), "education" (degree or certificate).
+- "must": false when the job calls it a plus, preferred, an advantage or nice to have; otherwise true.
+- "evidence": the words of the resume that show it, copied exactly, or null. Read the WHOLE resume for it: every
+  job, project, certificate and the skills list. The resume may use different words for the same work: "Worked on
+  prompt templates" is evidence of prompt engineering.
+- "status": "shown" when a job or project shows it in use, "partial" when it is there but the detail this job
+  cares about is missing, "listed" when it is only named, "absent" when it is nowhere.
+- "gap": for partial and absent, one plain sentence of at most 20 words: what is missing, and the closest thing
+  the resume does have ("Retrieval is described, but not how its answers were evaluated"). Else null.
+- A range such as "2-4 years" is met by 2 years. Take the years from MEASURED FACTS.
+- Skip company marketing, perks, location and generic phrases such as "team player".
+
+Each item looks like this:
+{"requirement": "...", "terms": ["...", "..."], "kind": "tool", "must": true, "evidence": "... or null", "status": "shown", "gap": null}
+
+STEP 2 - RUBRIC - give each item an integer inside its range. Do NOT add them up; code does that.
+Judge every item on its own. 0 means nothing at all supports it, which is rare for seniority and industry: a
+candidate one level below the job, or from a neighbouring industry, gets about half the points.
 
 ATS readiness:
   headings      [0-15] section headings clearly labelled
@@ -148,31 +184,26 @@ Job match:
   industry      [0-10] industry match
   education     [0-10] certifications / education requirements
 
-GAPS - go through every requirement in the job description and search the WHOLE resume for it,
-projects and skills included, before calling it a gap.
-- Absent: "No mention of Kafka or any message broker".
-- Present but thin: say what is there and what is missing, naming the project:
-  "Handled Google Ads at BrightCart, but no budget or result is given".
-- Never write "No mention of X" when X, or an obvious form of it, is in the resume.
-- Skip company marketing, perks and generic soft skills.
-At least 1, at most 12, most important first.
-
 Return JSON:
 {
-  "ats": {"headings": 0, "parse_safety": 0, "consistency": 0, "quantified": 0, "keywords": 0, "language": 0, "contact": 0},
-  "match": {"hard_skills": 0, "domain": 0, "experience": 0, "seniority": 0, "industry": 0, "education": 0},
-  "gaps": ["..."],
+  "requirements": {
+{{job_line_keys}}
+  },
+  "ats": {"headings": <0-15>, "parse_safety": <0-10>, "consistency": <0-10>, "quantified": <0-20>, "keywords": <0-25>, "language": <0-10>, "contact": <0-10>},
+  "fit": {"level": "one short sentence: the candidate's level against the level of this job",
+          "industry": "one short sentence: the fields the candidate worked in against the field of this job"},
+  "match": {"hard_skills": <0-30>, "domain": <0-15>, "experience": <0-20>, "seniority": <0-15>, "industry": <0-10>, "education": <0-10>},
   "formatting_issues": ["short, specific issue", "..."],
   "resume_summary": "2-3 sentences",
   "jd_summary": "2-3 sentences"
 }""",
         variables={
             "resume_text": 24_000, "job_description": 12_000,
-            "deterministic_findings": 4_000, "score_guidance": 1_500,
+            "deterministic_findings": 4_000, "score_guidance": 1_500, "job_lines": 12_000, "job_line_keys": 2_000,
         },
         required=("resume_text", "job_description"),
-        model_config=_cfg(CHEAP_MODEL, 1_600, temperature=0.1, cache_ttl_seconds=7 * _DAY),
-        output_schema={"type": "json", "required": ["ats", "match", "gaps", "resume_summary", "jd_summary"]},
+        model_config=_cfg(CHEAP_MODEL, 6_000, temperature=0.0, cache_ttl_seconds=7 * _DAY),
+        output_schema={"type": "json", "required": ["requirements", "ats", "match", "resume_summary", "jd_summary"]},
     ),
     WorkflowSpec(
         key="question_generation",
@@ -187,7 +218,7 @@ Return JSON:
             "specific questions about their real work to find experience they left out. "
             "Respond ONLY with a JSON object."
         ),
-        user_prompt_template="""Write questions that find real experience missing from this resume.
+        user_prompt_template="""Write questions that close the gaps between this resume and this job.
 The answers become resume bullets, so each question must be answerable with a fact.
 
 RESUME:
@@ -199,14 +230,17 @@ JOB DESCRIPTION:
 GAPS FOUND (numbered, most important first):
 {{gaps}}
 
-WHAT TO ASK, best first
-1. A result. Take the work in the resume that matters most for this job and has no result yet, and ask what
-   changed because of it, before and after: time, money, errors, people served, volume. Two or three
-   questions should do this.
-2. A detail that would prove a requirement of this job, about work in the resume where it could really have
-   come up.
-3. The one or two biggest tools or duties this job requires that the resume never mentions, asked plainly
-   and by name: "Have you used Go anywhere, even in a small project? If yes, what did it do?"
+WHAT TO ASK
+1. Work down the numbered gaps in order. Every gap gets a question, and the question names the missing thing in
+   the job's own words, so the candidate sees at once what it is about. Give its number in "gap_indices".
+   Put two gaps in one question only when they belong to the same piece of work (Docker and AWS).
+   - Not in the resume: ask whether they did it, where it could really have come up, and what they did: "Did you
+     deploy the chatbot with Docker, or anything else? If yes, what did you set up?"
+   - Only named in the skills: ask where they used it and for what.
+   - There but thin: ask for the one detail the gap says is missing.
+2. Only if fewer than {{max_questions}} questions came out of that: one or two about a result. Take the work in the
+   resume that matters most for this job and has no result yet, and ask what changed because of it, before and
+   after: time, money, errors, people served, volume. "gap_indices": [].
 
 HOW TO ASK
 - First find the place: which project or job in the resume is closest to this gap, and what does the
@@ -228,14 +262,10 @@ HOW TO ASK
   closing take, and is it faster than before?" is.
 - Name at most two tools in a question, and never test the candidate's knowledge.
 - Do not ask what the resume already answers. Do not assume they have the experience.
-- Skip gaps an answer cannot fix: years of experience, seniority, degree, industry, location.
-- Do not list the job's tools back at them ("Tally, SAP, Zoho or QuickBooks?"). Ask how they
-  do the thing: "When the month closes, what do you check first and how long does it take?"
+- Skip only gaps an answer cannot fix: years of experience, seniority, degree, industry, location.
+- Do not list the job's tools back at them ("Tally, SAP, Zoho or QuickBooks?").
 - Never start with "Can you describe", "Can you explain", "Can you discuss" or "What experience do you have".
-- Duty lines without any fact ("Responsible for reports") on the most relevant job or project come
-  first: ask what they did there, how many or how often, and what changed because of it.
-- At most {{max_questions}} questions, most useful for this job first. Merge related gaps. Fewer
-  good questions beat many weak ones.
+- At most {{max_questions}} questions, in the order of the gaps.
 - Do not mention gap numbers in the question.
 - "why": at most 18 words, written to the candidate, naming what this job asks for: "This job asks for month-end
   closing, and a number makes yours stand out." Never "To assess", "To verify", "Checks" or "Finds".
@@ -279,27 +309,37 @@ Return JSON:
 === CANDIDATE'S ANSWERS TO FOLLOW-UP QUESTIONS ===
 {{qa_pairs}}
 
+=== WHAT THIS JOB ASKS FOR, AND WHERE THE RESUME STANDS (checked by code) ===
+{{requirements}}
+
 === JOB KEYWORDS MISSING FROM THE RESUME (measured) ===
 {{missing_skills}}
 
 === ISSUES FOUND BY CODE ===
 {{detected_issues}}
 
-Work like this. First note the job's must-haves, then which of them this candidate really covers.
+Work like this. Take the must-haves above that are "only listed", "thin" or "NOT in the resume" and look for proof
+in the answers and in the resume's own lines. Where there is proof, a bullet must name that must-have in the job's
+words: that is what raises the match. Where there is none, leave it out everywhere.
+Few strong changes beat many small ones: the candidate reads and decides on every single one.
 
 STEP 1 - SUMMARY. Always write one item with section "Summary": two or three sentences, 35 to 60 words,
-that replace the current summary or objective. Name the candidate's real role or field in the closest
+that replace the current summary or objective. Each is a whole sentence with a verb, not a list of topics:
+"AI engineer with 2 years in support chatbots who builds RAG pipelines in Python." Name the candidate's real role or field in the closest
 truthful term this job uses, and the setting they work in. Then name, in the job's own words, the four to
 six must-haves they really cover. End with their one or two results that matter most for this job, with
 the numbers exactly as given: never compute a percentage or a total yourself. Do not write "seeking", "looking for", "passionate", "hardworking", "team player".
-State years of experience only if the resume states them. Do not claim the job's title or level.
+State years of experience only if the resume states them. Call the candidate by the title they have held, never
+by the title of this job. The employer's product, market and teams are not the candidate's ("for a SaaS company",
+"consumer brand", "with design and sales teams"): never copy them.
 
 STEP 2 - USE THE ANSWERS. The candidate took time to write them; they matter most.
 Every answer that states something they did must show up in a bullet, with its specifics: names of
 tools, methods and systems, sizes, before and after numbers.
 - If the resume has a weak line about the same work ("Handled email newsletters"), "rewrite" that
   line with the facts from the answer. Do not leave the weak line next to a new strong one.
-- Otherwise write an "addition".
+- Otherwise write an "addition". Additions to a job or project come from the answers only: a tool that merely
+  stands in the skills list is no proof of where or how it was used.
 - An answer with two separate results becomes two bullets.
 - An answer of "no" or "I have not used it" gives you nothing: never mention the missing thing.
 
@@ -308,20 +348,23 @@ STEP 3 - WEAK LINES. Go through every remaining line of every entry, and handle 
 - Duty only ("Responsible for...", "Did documentation"): rewrite it with facts from the resume or the
   answers. If there are none, do not pad it with plausible detail ("in line with protocols", "to
   update plans"): remove it (step 5) when the entry has better lines, else leave it.
-- Two facts in one bullet, or over 30 words: "rewrite" as two bullets, separated by a line break
-  inside "suggestion". Keep every number and name.
+- Over 30 words, or two unrelated facts in more than 20 words: "rewrite" as two bullets, separated by a line
+  break inside "suggestion". Keep every number and name. Never split a shorter line.
 - The job's own term fits what they did but is missing: use it in the bullet. Example: the job says
   "patient education", the line says "taught families": write "patient education".
-- Otherwise leave the line alone. Swapping words is not an improvement.
+- Keep the candidate's share of the work: "Helped with" and "Assisted" stay help ("Helped write unit tests in
+  PyTest"), "Responsible for" becomes "Ran" or "Maintained", never "Owned" or "Led".
+- Otherwise leave the line alone. Swapping words is not an improvement. Education and certificates stay as they are.
 
 STEP 4 - SKILLS. One "addition" with section "Skills": comma-separated names only, for tools, methods
 and competencies this job asks for that the candidate's resume or answers prove, and that the skills
 section lacks. Use the job's wording. Each needs proof: a job requirement the candidate never mentions
 stays out, here and in the summary. No soft skills, no result names such as "ROAS".
 
-STEP 5 - ORDER AND CUTS, type "structure", at most 4:
+STEP 5 - ORDER AND CUTS, type "structure", at most 3:
 - To remove a line that is empty of facts, repeated, or irrelevant to this job (hobbies, soft-skill
-  claims): put the line in "original", copied verbatim. Never remove a real result, a job, a project,
+  claims): put the line in "original", copied verbatim, and say in "reason" why the resume is better without it.
+  The candidate decides. Never remove a line that touches anything this job asks for. Never remove a real result, a job, a project,
   a degree or a certification.
 - To put the most relevant job or project of a section first: its heading in "target". Never reorder
   jobs that are dated; only projects.
@@ -342,6 +385,10 @@ HARD RULES
 - Do not explain why the work matters or what it demonstrates. State what was done.
 - Never upgrade: internship -> job, contributed -> led, built locally -> deployed to production.
 - Use a job-description term only where it truthfully names what the candidate did.
+- Every bullet starts with a verb in the past tense ("Processed", "Filed"), for the current job too.
+- Each "original" is used once, and its rewrite is about the same work. Never put a different fact in its place.
+- Never add how or why a thing was done unless the material says so for that same line ("by preparing documents",
+  "tracking engagement", "with the sales team").
 - "suggestion" is finished resume text: no "I", no notes, no comments to the reader.
 - Never write the same fact in two bullets.
 - If one missing fact would make the line much stronger, keep the line factual and ask for it in
@@ -380,12 +427,12 @@ Return JSON:
 }""",
         variables={
             "resume_text": 24_000, "job_description": 10_000, "qa_pairs": 14_000,
-            "missing_skills": 1_500, "detected_issues": 8_000, "resume_entries": 4_000,
+            "missing_skills": 1_500, "detected_issues": 8_000, "resume_entries": 4_000, "requirements": 5_000,
             "max_suggestions": 4,
         },
         required=("resume_text", "max_suggestions"),
         model_config=_cfg(WRITER_MODEL, 5_000, temperature=0.3, cache_ttl_seconds=_DAY,
-                          fallback_model=BALANCED_MODEL, max_suggestions=18),
+                          fallback_model=BALANCED_MODEL, max_suggestions=14),
         output_schema={"type": "json", "required": ["suggestions"]},
     ),
     WorkflowSpec(
@@ -415,6 +462,9 @@ Return JSON:
 === JOBS AND PROJECTS (exact headings for "target") ===
 {{resume_entries}}
 
+=== WHAT THIS JOB ASKS FOR, AND WHERE THE ORIGINAL RESUME STOOD ===
+{{requirements}}
+
 === JOB TERMS THIS MATERIAL DOES NOT PROVE (never write them) ===
 {{unproven_terms}}
 
@@ -429,7 +479,7 @@ Check in this order:
 2. Summary: 35 to 60 words in two or three full sentences. First the field this job hires for, with the setting and the
    size of the work. Then the must-haves the candidate really covers, in the job's own words, told as work they did
    ("Built the call platform on FastAPI and Redis, with RAG over the call history"), not as a list of topics.
-   Then one or two results with their numbers. Leave a summary that does this alone; never make it
+   Then one or two results with their numbers. Every sentence has a verb ("Accountant who runs ..."), no fragments. Leave a summary that does this alone; never make it
    shorter or more general. A number belongs to one piece of work: never attach it to another
    ("voice agents and a shop used by 500 people" is false when only the shop has 500 users).
 3. Every bullet. What was done, how, and the number or the result the material gives. Put a result in the same bullet
@@ -448,8 +498,11 @@ Check in this order:
 Rules
 - Keep every number, name and tool of a line you rewrite, unless it moves to another line you return.
 - Never add a requirement the material does not prove, a computed number, or plausible filler.
-- Do not touch lines that are already good. Do not remove jobs, projects, degrees, papers or results.
-- At most 20 changes. Cover every item under MUST BE HANDLED before anything else.
+- Do not touch lines that are already good: the candidate has to read and approve every change you make. Do not
+  remove jobs, projects, degrees, papers or results, and no line that touches something this job asks for.
+- Keep the candidate's share of the work: "helped" stays help. Never "Owned" or "Led" unless the material says so.
+  Call the candidate by a title they have held, never by the title of this job.
+- At most 12 changes. Cover every item under MUST BE HANDLED before anything else.
 
 """ + STYLE_RULES + """
 
@@ -457,7 +510,7 @@ Return JSON:
 {"changes": [{"line": "the draft line exactly as it stands, or null for a new bullet", "new": "the corrected text, or null to remove the line", "section": "Summary | Experience | Projects", "target": "exact heading for a new bullet, else null", "reason": "one short sentence"}],
  "projects_last": [], "leave_out": []}""",
         variables={"draft_resume": 26_000, "job_description": 10_000, "candidate_material": 40_000,
-                   "resume_entries": 4_000, "must_fix": 8_000, "unproven_terms": 1_500},
+                   "resume_entries": 4_000, "must_fix": 8_000, "unproven_terms": 1_500, "requirements": 5_000},
         required=("draft_resume", "job_description", "candidate_material"),
         model_config=_cfg(REVIEW_MODEL, 5_500, temperature=0.2, cache_ttl_seconds=_DAY,
                           fallback_model=WRITER_MODEL),

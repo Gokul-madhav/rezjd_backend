@@ -99,6 +99,27 @@ def polish(text: str, source: str = "") -> str:
     return out[:1].upper() + out[1:] if capital else out
 
 
+_IRREGULAR = {"run": "Ran", "write": "Wrote", "build": "Built", "make": "Made", "keep": "Kept", "lead": "Led", "teach": "Taught",
+              "hold": "Held", "sell": "Sold", "set": "Set", "cut": "Cut", "file": "Filed", "prepare": "Prepared", "process": "Processed",
+              "manage": "Managed", "maintain": "Maintained", "handle": "Handled", "create": "Created", "develop": "Developed",
+              "design": "Designed", "organise": "Organised", "organize": "Organized", "check": "Checked", "test": "Tested",
+              "track": "Tracked", "plan": "Planned", "report": "Reported", "help": "Helped", "assist": "Assisted",
+              "support": "Supported", "monitor": "Monitored", "deploy": "Deployed", "reconcile": "Reconciled", "review": "Reviewed"}
+
+
+# "Processes invoices" too; words that are also plural nouns ("Reports", "Tests") stay.
+_IRREGULAR.update({re.sub(r"(?<=[sh])$", "e", base) + "s": past for base, past in list(_IRREGULAR.items())
+                   if base not in {"set", "cut", "test", "plan", "report", "design", "track", "review", "support", "lead", "check"}})
+
+
+def past_tense(text: str) -> str:
+    """"Run the pages" -> "Ran the pages": one tense in all bullets."""
+    def line(value: str) -> str:
+        first, space, rest = value.partition(" ")
+        return _IRREGULAR.get(first.lower(), first) + space + rest if first[:1].isupper() else value
+    return "\n".join(line(value) for value in text.splitlines())
+
+
 def is_not_resume_text(text: str) -> bool:
     """First-person remarks and "I have not used X" notes never belong in a resume."""
     return bool(_NOT_RESUME_TEXT.search(text or "") or re.search(r"\bI [a-z]", text or ""))
@@ -177,6 +198,26 @@ def drop_borrowed_field(summary: str, source: str, jd_text: str) -> str:
         return "" if len(borrowed) >= 2 and not words & known or words and borrowed == words else match.group(0)
 
     return _FIELD.sub(cut, summary)
+
+
+def borrowed_phrases(text: str, source: str, jd_text: str) -> list[str]:
+    """Phrases copied from the job post that nothing of the candidate's supports ("consumer brand", "work with
+    design and sales teams on launches")."""
+    def words(value: str) -> list[str]:
+        return re.findall(r"[a-z0-9+#/]+", value.lower())
+
+    asked, own = " ".join(words(jd_text)), " ".join(words(source))
+    known, wanted, said = _stems(source), _stems(jd_text), words(text)
+    found = []
+    for n in range(len(said) - 1):
+        four = " ".join(said[n:n + 4])
+        if n + 4 <= len(said) and len(_stems(four) - _GENERIC) >= 2 and _stems(four) - _GENERIC - known and f" {four} " in f" {asked} " and f" {four} " not in f" {own} ":
+            found.append(four)
+            continue
+        pair = [_stems(w) for w in said[n:n + 2]]
+        if all(p and p <= wanted and not p & known and not p & _GENERIC for p in pair):
+            found.append(" ".join(said[n:n + 2]))
+    return found
 
 
 def is_padding(suggested: str, source: str) -> bool:
