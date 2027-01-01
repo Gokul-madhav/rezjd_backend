@@ -69,7 +69,11 @@ _FLAG_MESSAGES = {
 
 
 # Tools that prove a practice the vocabulary knows under another name.
-_IMPLIED = {"ci/cd": ("github actions", "gitlab ci", "jenkins", "circleci", "azure pipelines")}
+_IMPLIED = {"ci/cd": ("github actions", "gitlab ci", "jenkins", "circleci", "azure pipelines"),
+            "javascript": ("typescript",), "prompt engineering": ("system prompt", "prompt template", "few-shot", "few shot"), "rest apis": ("fastapi", "flask api", "django rest", "express api"),
+            "rest api": ("fastapi", "flask api", "django rest", "express api")}
+for _name in ("vector database", "vector databases", "vector db", "vector store", "vector stores"):
+    _IMPLIED[_name] = ("chromadb", "pinecone", "weaviate", "faiss", "qdrant", "milvus", "pgvector")
 
 
 def unproven_terms(jd_text: str, source: str) -> list[str]:

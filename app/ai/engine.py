@@ -160,7 +160,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ai.limits": {"max_output_tokens_ceiling": 8000, "cache_enabled": True},
     "ai.disabled_workflows": {"keys": []},
     "features": {"resume_roast": True, "job_alerts": True, "suggestion_regenerate": True},
-    "generation": {"max_suggestions": 14, "max_questions": 8},
+    "generation": {"max_suggestions": 14, "max_questions": 15},
 }
 _settings_cache: tuple[float, dict[str, Any]] = (0.0, {})
 _SETTINGS_TTL = 60.0

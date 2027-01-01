@@ -81,6 +81,8 @@ class QuestionsResponse(BaseModel):
     # Same order as ``questions``: why each answer matters, and whether the
     # question can be skipped.
     details: List[QuestionDetail] = Field(default_factory=list, max_length=20)
+    # Jobs and projects of the resume: where the candidate can say an answer belongs.
+    places: List[str] = Field(default_factory=list, max_length=60)
 
 
 class QAPair(BaseModel):
@@ -133,6 +135,7 @@ class Suggestion(BaseModel):
 class SuggestionsResponse(BaseModel):
     suggestions: List[Suggestion] = Field(..., max_length=50)
     # Job and project headings found in the resume, for choosing a target.
+    # A suggestion of category "new_project" is a whole project: its heading, then one point per line.
     targets: List[str] = Field(default_factory=list, max_length=60)
     # Identifies this set for the approval endpoints; null when suggestions
     # could not be stored (database not configured).

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import Future
 from decimal import Decimal
 
 import pytest
@@ -33,7 +34,7 @@ ANALYSIS_JSON = {
 }
 QUESTIONS_JSON = {"questions": [
     {"question": "Have you used Kubernetes?", "why": "The role requires it.", "optional": False, "gap_indices": [1]},
-    {"question": "Any AWS exposure?", "why": "Preferred skill.", "optional": True, "gap_indices": [9]},
+    {"question": "Any AWS exposure?", "why": "Preferred skill.", "optional": True, "gap_indices": [5]},
 ]}
 SUGGESTIONS_JSON = {"suggestions": [
     {"type": "rewrite", "section": "Experience", "category": "action_verb", "style": "concise",
@@ -97,10 +98,27 @@ def _reset_ai_state():
     pricing.set_pricing_override(None)
 
 
+class _OneAfterTheOther:
+    """The in-memory test database has one connection, so the two first steps do not overlap here."""
+
+    def __init__(self, max_workers=None):
+        pass
+
+    def submit(self, fn, *args):
+        done: Future = Future()
+        done.set_result(fn(*args))
+        return done
+
+    def shutdown(self, wait=True):
+        pass
+
+
 @pytest.fixture()
-def fake_model():
+def fake_model(monkeypatch):
+    monkeypatch.setattr(gpt_service, "ThreadPoolExecutor", _OneAfterTheOther)
     model = FakeModel({
         "resume_analysis": ANALYSIS_JSON, "question_generation": QUESTIONS_JSON,
+        "job_requirements": {"requirements": []},  # nothing usable: the analysis's own list is checked
         "resume_suggestions": SUGGESTIONS_JSON,
         "resume_review": {"changes": []},
         "latex_generation": typeset(RESUME),
@@ -401,9 +419,11 @@ def test_full_flow_call_count_and_models(db_session, fake_model):
 
     assert "\\begin{document}" in latex and scores["updated_ats_score"] >= analysis.ats_score
     # Deterministic pre-check skipped the classifier; rescoring made no call.
-    assert [w for w, _ in fake_model.calls] == [
-        "resume_analysis", "question_generation", "resume_suggestions", "resume_review", "latex_generation"]
-    assert [m for _, m in fake_model.calls] == ["gpt-4o-mini", "gpt-5.4-mini", "gpt-4.1", "gpt-5.4-mini", "gpt-4.1-mini"]
+    # The first two run side by side, in either order.
+    assert sorted(fake_model.calls[:2]) == [("job_requirements", "gpt-5.4-mini"), ("resume_analysis", "gpt-4o-mini")]
+    assert fake_model.calls[2:] == [
+        ("question_generation", "gpt-5.4-mini"), ("resume_suggestions", "gpt-4.1"), ("resume_review", "gpt-5.4-mini"),
+        ("latex_generation", "gpt-4.1-mini")]
     assert {r.workflow_id for r in db_session.scalars(select(AIUsageLog))} == {"flow_full_01"}
 
 
@@ -448,7 +468,7 @@ def test_analyze_endpoint_returns_breakdown_and_replays_without_a_second_call(cl
     body = first.json()
     assert body["breakdown"]["ats_max"]["keywords"] == 25 and body["keyword_coverage"] is not None
     assert client.post("/analyze/", json=payload).json() == body
-    assert len(fake_model.calls) == 1 and client.get("/billing/state").json()["credits"] == 1
+    assert len(fake_model.calls) == 2 and client.get("/billing/state").json()["credits"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -620,10 +640,10 @@ def test_usage_summary_and_settings(api, auth_as, fake_model):
 
     auth_as("admin-1", email="admin@example.com", admin=True)
     summary = api.get("/api/v1/admin/ai/usage/summary?days=7").json()
-    assert summary["totals"]["tasks"] == 3 and summary["totals"]["model_calls"] == 2
-    assert summary["totals"]["cache_hits"] == 1 and summary["per_resume"]["resumes"] == 1
-    assert summary["most_expensive_task"] == "latex_generation"
-    assert summary["per_resume"]["avg_model_calls"] == 2.0
+    assert summary["totals"]["tasks"] == 5 and summary["totals"]["model_calls"] == 3
+    assert summary["totals"]["cache_hits"] == 2 and summary["per_resume"]["resumes"] == 1
+    assert summary["most_expensive_task"] == "job_requirements"  # same tokens everywhere, the dearer model
+    assert summary["per_resume"]["avg_model_calls"] == 3.0
     assert "estimated" in summary["cost_basis"]
 
     assert api.put("/api/v1/admin/settings/ai.limits", json={"value": {"max_output_tokens_ceiling": 5}}).status_code == 422
@@ -636,7 +656,7 @@ def test_usage_summary_and_settings(api, auth_as, fake_model):
     assert models["pricing_per_million_usd"]["gpt-4o-mini"]["input"] == 1.0
     assert api.get("/api/v1/admin/audit").json()["entries"][0]["action"] == "setting.update"
     overview = api.get("/api/v1/admin/overview").json()
-    assert overview["ai"]["model_calls_30d"] == 2 and overview["users"]["active_30d"] == 1
+    assert overview["ai"]["model_calls_30d"] == 3 and overview["users"]["active_30d"] == 1
 
 
 def test_no_secrets_in_admin_responses(api, auth_as, monkeypatch):

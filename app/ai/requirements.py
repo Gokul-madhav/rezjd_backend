@@ -39,14 +39,16 @@ _YEARS = re.compile(
 
 @lru_cache(maxsize=4096)
 def _literal(term: str) -> Optional[re.Pattern[str]]:
-    words = [w for w in re.split(r"[\s/&-]+", term.strip(" .,;:()")) if w]
+    # The dot of ".NET" stays: without it "nnU-Net" is a .NET project.
+    words = [w for w in re.split(r"[\s/&-]+", term.strip(" ,;:()").rstrip(".")) if w]
     if not words:
         return None
     body = _SPACE.join(re.escape(w) for w in words)
     plural = r"(?:e?s)?" if words[-1][-1:].isalpha() else ""
     # "Go", "R" and "C" are words or letters of ordinary text unless the case fits.
     flags = 0 if len(term.strip()) <= 2 else re.I
-    return re.compile(rf"(?<![\w+#.]){body}{plural}(?![\w+#])", flags)
+    before = "" if words[0][0] == "." else r"(?<![\w+#.])"
+    return re.compile(rf"{before}{body}{plural}(?![\w+#])", flags)
 
 
 def mentions(term: str, text: str) -> bool:
@@ -57,11 +59,14 @@ def mentions(term: str, text: str) -> bool:
         return False
     known = _alias_index().get(normalize_skill(term))
     if known in _CASE_SENSITIVE:
-        return bool(_CASE_SENSITIVE[known].search(text)) or known in extract_skills(text, limit=400)
+        return bool(_CASE_SENSITIVE[known].search(text)) or known in extract_skills(text, limit=400) or any(
+            t in text.lower() for t in _IMPLIED.get(known.lower(), ()))
     if pattern.search(text):
         return True
+    if term.startswith("."):
+        return False
     low = text.lower()
-    if known and (known in extract_skills(text, limit=400) or any(t in low for t in _IMPLIED.get(known.lower(), ()))):
+    if any(t in low for t in _IMPLIED.get((known or term).lower(), ())) or known and known in extract_skills(text, limit=400):
         return True
     # "vendor reconciliation" is there when a line says "reconciled 40 vendor accounts". Names of
     # products never match this way: "Meta Ads" next to "Google Analytics" is not "Google Ads".
@@ -105,6 +110,8 @@ def experience_years(resume_text: str, today: Optional[date] = None) -> Optional
         for line in lines[start:end]:
             if re.match(r"\s*[•●▪◦*-]\s", line):
                 continue
+            # "June - July 2025": the year belongs to both months.
+            line = re.sub(r"\b([A-Z][a-z]{2,8})\.?(\s*[-\u2013\u2014]\s*)([A-Z][a-z]{2,8}\.?\s+(\d{4}))\b", r"\1 \4\2\3", line)
             first, last, current, found = _find_dates(line)
             if not found or not first or not (last or current):
                 continue
@@ -123,7 +130,21 @@ def _years(word: str) -> float:
 
 
 def _clean(value: Any, limit: int) -> str:
-    return re.sub(r"\s+", " ", str(value or "")).strip(" .;,")[:limit]
+    text = re.sub(r"\s+", " ", str(value or "")).strip().rstrip(" .;,").lstrip(" ;,")
+    # "Additional: SQL/NoSQL", "Backend: Java": the label of a list is not part of the name.
+    return re.sub(r"^[A-Z][A-Za-z -]{2,24}:\s+(?=\S)", "", text)[:limit]
+
+
+# Words of job posts that no resume line can show or disprove.
+_SLOGAN = re.compile(
+    r"without compromising|best practices|\bfoundation (?:in|of)\b|production[- ]ready|production[- ]grade|high[- ]quality|world[- ]class|"
+    r"fast[- ]paced|team player|self[- ]?starter|passion|mindset|ownership|\bAI[- ]native\b|accelerat\w+ (?:delivery|development|innovation)|"
+    r"practical knowledge|attention to detail|(?:communication|interpersonal|problem[- ]solving|analytical) skills?|"
+    r"(?:front|back)[- ]?end (?:and|&) (?:front|back)[- ]?end|^collaborat\w+ with|cross[- ]functional|stakeholder|^(?:enterprise|business) (?:applications?|engineering|software|systems)$", re.I)
+
+
+def _slogan(name: str, kind: str) -> bool:
+    return kind != "tool" and bool(_SLOGAN.search(name)) and not extract_skills(name, limit=5)
 
 
 _LEAD_IN = re.compile(
@@ -192,7 +213,7 @@ def _skipped(rows: list[dict[str, Any]], jd_text: str) -> list[dict[str, Any]]:
         if skill in have:
             continue
         line = next((x for x in re.split(r"[\n;]|(?<=[.])\s", jd_text) if mentions(skill, x)), "")
-        if line.strip() == _title(jd_text) or _YEARS.search(line) or re.search(r"\bor\b|\bsuch as\b", line):
+        if line.strip() == _title(jd_text) or _YEARS.search(line) or re.search(r"\bor\b|\bsuch as\b|\be\.g|\s/\s", line):
             continue  # a title, a field of work, or one of several accepted choices
         out.append({"requirement": skill, "terms": [skill], "kind": "tool"})
     return out
@@ -207,6 +228,169 @@ def check(raw: Any, resume_text: str, jd_text: str) -> list[dict[str, Any]]:
     if len(rows) >= MIN_REQUIREMENTS:
         rows += _check(_skipped(rows, jd_text), resume_text, jd_text, {r["name"].casefold() for r in rows})
     return _joined(rows, jd_text)[:35]
+
+
+def _shows(text: str, in_use: str) -> bool:
+    """Every telling word of ``text`` stands in the jobs and projects."""
+    words = _stems(text) - {"work", "product", "service", "servic", "skill", "project", "experience"}
+    return bool(words) and words <= _stems(in_use)
+
+
+_ALL_OF = re.compile(r"\s+(?:and|&)\s+|\s*,\s*", re.I)
+_CHOICE = re.compile(r"\bor\b|\bsuch as\b|\blike\b|\be\.g|\s/\s|\w{4}/\w{4}", re.I)
+
+
+def _own_terms(name: str, terms: list[str], jd_text: str) -> list[str]:
+    """Without the tools the post asks for separately: Docker does not prove "AWS deployment"."""
+    def separate(term: str) -> bool:
+        if term == terms[0] or mentions(term, name) or not extract_skills(term, limit=3):
+            return False
+        line = next((x for x in jd_text.splitlines() if mentions(term, x)), "")
+        return bool(line) and not _CHOICE.search(line)
+    return [t for t in terms if not separate(t)]
+
+
+# Names of a whole family: true for whoever shows one member of it.
+_FAMILY = re.compile(r"^(?:sql|nosql|javascript|rest(?:ful)? apis?|ci/cd|(?:sql|nosql|vector|relational) (?:databases?|stores?)|cloud|rag(?: pipelines?)?)$", re.I)
+
+
+def _job_word(name: str, terms: list[str], kind: str) -> str:
+    """The job's word for something the resume shows under another name. Never another product: whoever used
+    ChromaDB has shown "vector databases", not "Pinecone"."""
+    for word in (terms[0], name):
+        if len(word.split()) <= 4 and not re.search(r"\bor\b|\s/\s|\(", word) and (
+                _FAMILY.match(word) or kind == "skill" and not _slogan(word, "skill") and not extract_skills(word, limit=2)):
+            return word
+    return ""
+
+
+def _pairs(raw: Any) -> list[dict[str, Any]]:
+    """"Docker and Kubernetes" is two requirements: having one of them is not having both."""
+    out: list[dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = _clean(item.get("requirement"), 80)
+        parts = [p for p in _ALL_OF.split(name) if p]
+        named = [extract_skills(p, limit=3) for p in parts]
+        if len(parts) < 2 or not all(named) or item.get("kind") not in HARD_KINDS or re.search(r"\bor\b|/", name):
+            out.append(item)
+            continue
+        for part, skills in zip(parts, named):
+            terms = [t for t in item.get("terms") or [] if isinstance(t, str) and (mentions(part, t) or set(extract_skills(t, limit=3)) & set(skills))]
+            out.append({**item, "requirement": part, "terms": [part, *terms], "gap": None, "closest": None})
+    return out
+
+
+_FULL_STACK = re.compile(r"\bfull[- ]?stack\b", re.I)
+_FRONT = ("React", "Angular", "Vue.js", "Next.js", "Svelte", "JavaScript", "TypeScript")
+_BACK = ("FastAPI", "Django", "Flask", "Node.js", "Express", "Spring Boot", ".NET", "Laravel", "Ruby on Rails", "Go")
+
+
+_LLM_WORK = re.compile(r"^(?:LLMs?|large language models?|gen(?:erative )?AI)(?:[- ](?:based|powered))?\s+"
+                       r"(?:(APIs?|API integrations?)|applications?|apps?|features?|systems?|solutions?|concepts?|technolog(?:y|ies))$", re.I)
+# What a degree is in. It belongs to the education line, it is no skill to ask about.
+_SUBJECT = re.compile(r"^(?:computer science|information technology|software engineering|engineering|mathematics|statistics)"
+                      r"(?: degree| background| fundamentals)?$", re.I)
+_LLM_MODEL = re.compile(r"\b(?:OpenAI|Anthropic|Claude(?! Code)|GPT-?\d|Gemini|Mistral|Llama)\b")
+_LLM = re.compile(r"\bLLMs?\b|large language model", re.I)
+
+
+def _llm_work(name: str, in_use: str) -> bool:
+    """A product that runs on Claude or GPT is an LLM application and uses an LLM API, though no line says so."""
+    asked = _LLM_WORK.match(name)
+    return bool(asked and (_LLM_MODEL.search(in_use) or not asked.group(1) and _LLM.search(in_use)))
+
+
+def borrowed(original: str, text: str, proof: str, items: Any) -> bool:
+    """The new wording claims something this job asks for that this job or project never showed."""
+    for r in items or []:
+        if not isinstance(r, dict) or r.get("kind") not in HARD_KINDS or not isinstance(r.get("terms"), list):
+            continue
+        words = [str(r.get("name") or ""), *(str(t) for t in r["terms"])]
+        new = [w for w in words if (pattern := _literal(w)) and pattern.search(text or "") and not pattern.search(original or "")]
+        if new and not _any(words, proof) and not _llm_work(str(r.get("name") or ""), proof):
+            return True
+    return False
+
+
+def _both_ends(in_use: str) -> bool:
+    """One job or project names a front end and a back end: that is full-stack work, whatever it is called."""
+    return any(_any(list(_FRONT), line) and _any(list(_BACK), line) for line in in_use.splitlines())
+
+
+def reviewed(raw: Any, resume_text: str, jd_text: str) -> list[dict[str, Any]]:
+    """The list of the requirements step. It read the whole post, so its merging is kept; its claims are still looked up."""
+    in_use = _in_use(resume_text)
+    out: list[dict[str, Any]] = []
+    for item in _pairs(raw)[:30]:
+        name = _clean(item.get("requirement"), 80)
+        kind = item.get("kind") if item.get("kind") in KINDS else "skill"
+        terms = list(dict.fromkeys(t for t in (_clean(t, 60) for t in (
+            item.get("terms") if isinstance(item.get("terms"), list) else [])) if t))[:8] or [name]
+        if kind in HARD_KINDS:
+            terms = _own_terms(name, terms, jd_text)
+            twin = _KIND_WORD.sub("", terms[0]).casefold()
+            if any(r["kind"] in HARD_KINDS and _KIND_WORD.sub("", r["terms"][0]).casefold() == twin for r in out):
+                continue
+        asks = str(item.get("asks") or "").strip()
+        if kind not in ("experience", "education") and _SUBJECT.match(name):
+            continue
+        if not name or _slogan(name, kind) or any(name.casefold() == r["name"].casefold() for r in out):
+            continue
+        if not (len(asks) > 2 and original_is_from_resume(asks, jd_text)) and not _any([name, *terms], jd_text):
+            continue  # the job post never says it
+        if kind in ("experience", "education") and any(r["kind"] == kind for r in out):
+            continue
+        claimed = item.get("status") if item.get("status") in CREDIT else "absent"
+        closest, gap = _clean(item.get("closest"), 160), _clean(item.get("gap"), 300)
+        if kind in ("experience", "education"):
+            status, gap = _fact(kind, " ".join([name, asks]), terms, claimed, gap, resume_text)
+        else:
+            quote = str(item.get("evidence") or "").strip()
+            status = _found(terms, resume_text, in_use)
+            if kind != "tool" and claimed in ("shown", "partial") and len(quote) > 5 and original_is_from_resume(quote, resume_text):
+                status = claimed if original_is_from_resume(quote, in_use) else max(status, "listed", key=CREDIT.__getitem__)
+                if status == "listed" and closest and _shows(closest, in_use):
+                    status = "partial"  # "only in the skills list", next to the project that shows it
+            elif kind != "tool" and status == "shown" and claimed != "shown":
+                status = "partial"  # one of its words is there, the work itself is not plain to see
+            if status != "shown" and _FULL_STACK.search(name) and not extract_skills(name, limit=2) and _both_ends(in_use):
+                status = "shown"
+            if status != "shown" and (_llm_work(name, in_use) or name.lower() in _IMPLIED and mentions(name, in_use)):
+                status = "shown"
+        if closest and (kind in SOFT_KINDS or not _shows(closest, in_use)):
+            closest = ""
+        said = _literal(terms[0])
+        out.append({"name": name, "terms": terms, "kind": kind, "must": item.get("must") is not False, "status": status,
+                    "gap": gap if status in ("absent", "partial") else "",
+                    "closest": closest if status in ("absent", "listed") and kind not in ("experience", "education") else "",
+                    # The work is there; the job calls it something else.
+                    "reword": bool(status == "shown" and kind in HARD_KINDS and said and not said.search(resume_text or "")
+                                   and _job_word(name, terms, kind))})
+    out = _either(out, jd_text)
+    if len(out) >= MIN_REQUIREMENTS:
+        out += [{**r, "closest": "", "reword": False} for r in _check(
+            _skipped(out, jd_text), resume_text, jd_text, {r["name"].casefold() for r in out})]
+    return out[:24]
+
+
+def _either(rows: list[dict[str, Any]], jd_text: str) -> list[dict[str, Any]]:
+    """"Java (Spring Boot) / .NET (C#)": two rows for one choice become one, met by either."""
+    for line in jd_text.splitlines():
+        sides = re.split(r"\s/\s", line)
+        if len(sides) < 2:
+            continue
+        picked = [next((r for r in rows if r["kind"] in HARD_KINDS and _any([r["terms"][0]], side)), None) for side in sides]
+        picked = [r for n, r in enumerate(picked) if r is not None and not any(r is p for p in picked[:n])]
+        if len(picked) < 2:
+            continue
+        best = max(picked, key=lambda r: CREDIT[r["status"]])
+        first = {**best, "name": " or ".join(r["name"] for r in picked)[:80], "must": any(r["must"] for r in picked),
+                 "terms": list(dict.fromkeys(t for r in [best, *picked] for t in r["terms"]))[:10]}
+        at = next(n for n, r in enumerate(rows) if r is picked[0])
+        rows = [first if n == at else r for n, r in enumerate(rows) if n == at or not any(r is p for p in picked)]
+    return rows
 
 
 _KIND_WORD = re.compile(r"\s+(?:manager|platform|tools?|software|skills?|databases?|books)$", re.I)
@@ -247,6 +431,8 @@ def _check(items: list[dict[str, Any]], resume_text: str, jd_text: str, seen: se
         terms = list(dict.fromkeys(terms or [name]))[:7]
         if not name or name.casefold() in seen or (name.casefold() in title.casefold() and len(name) > 0.7 * len(title)):
             continue
+        if _slogan(name, kind) or kind == "experience" and any(r["kind"] == "experience" for r in out):
+            continue
         # A requirement the job post never states is the model's own idea.
         if kind not in ("experience", "education") and not _any([name, *terms], jd_text):
             continue
@@ -284,7 +470,10 @@ def _fact(kind: str, name: str, terms: list[str], claimed: str, gap: str, resume
             need = _years(asked.group(1))
             if have + 0.2 >= need:
                 return "shown", ""
-            return "partial", f"The job asks for {need:g}+ years and your dated jobs add up to about {have:g}"
+            total = f"about {have:g}" if have >= 1 else "under a year"
+            return ("partial" if have >= need / 2 else "absent"), f"The job asks for {need:g}+ years and your dated jobs add up to {total}"
+        if asked:
+            return "absent", f"The job asks for {_years(asked.group(1)):g}+ years and your resume has no dated jobs to count"
     elif claimed == "absent" and _any(terms, resume_text):
         return "shown", ""
     return claimed, gap
@@ -293,14 +482,20 @@ def _fact(kind: str, name: str, terms: list[str], claimed: str, gap: str, resume
 def gaps(items: list[dict[str, Any]]) -> list[str]:
     """What to tell the candidate: must-haves first, absent before thin."""
     order = {"absent": 0, "partial": 1, "listed": 2}
-    rows = sorted((r for r in items if r["status"] != "shown"), key=lambda r: (not r["must"], order[r["status"]]))
+    # Years and degrees last: no answer and no wording closes them.
+    rows = sorted((r for r in items if r["status"] != "shown"), key=lambda r: (
+        r["kind"] in ("experience", "education"), not r["must"], r["kind"] not in HARD_KINDS, order[r["status"]]))
     out = []
     for row in rows:
         name = row["name"][:1].upper() + row["name"][1:]
         if row["status"] == "listed":
-            text = f"{name}: only named in your skills or summary. No job or project shows you using it"
+            text = f"{name}: only named in your skills, summary or certificates. No job or project shows you using it"
         elif row["status"] == "partial":
             text = f"{name}: {row['gap']}" if row["gap"] else f"{name}: mentioned, but without any detail or result"
+        elif row["kind"] in ("experience", "education") and row["gap"]:
+            text = f"{name}: {row['gap']}"
+        elif row.get("closest"):
+            text = f"{name}: not in your resume. Closest: {row['closest']}"
         else:
             text = f"{name}: not in your resume"
             # The model's own words only when they add something, such as the closest thing that is there.
@@ -324,12 +519,24 @@ def askable(gap: str) -> bool:
     return bool(gap_name(gap)) and not _NOT_ASKABLE.search(gap)
 
 
+def closable(gap: str) -> bool:
+    """Not a matter of years or degrees, whatever the wording of the gap."""
+    return not _NOT_ASKABLE.search(gap or "")
+
+
+def in_resume(gap: str) -> bool:
+    """The gap is about something the resume does touch on."""
+    return "not in your resume" not in gap
+
+
 def plain_question(gap: str) -> str:
     """A direct question for a gap the model asked nothing about."""
     name = gap_name(gap)
     if "only named in" in gap:
         return f"Your resume names {name}, but no job or project shows it. Where did you use it, and what for?"
-    return f"This job asks for \u201c{name}\u201d. Have you done this in a job, a project or a course? If yes, where, and what did you do?"
+    if "not in your resume" not in gap:
+        return f"Your resume touches on {name}, but without detail. What exactly did you do, how often, and what came out of it?"
+    return f"This job asks for {name}. Have you used or done this in any project or job, even one that is not on your resume? If yes, what did you do?"
 
 
 def usable(items: Any) -> bool:
@@ -375,6 +582,8 @@ def measure(items: list[dict[str, Any]], resume_text: str) -> dict[str, float]:
             return 1.0
         return 0.7 if _any(row["terms"], resume_text) else 0.5 if CREDIT[row["status"]] else 0.0
 
+    if len(soft) < 2:
+        soft = []  # one duty says too little about a whole field
     shares = {"keywords": _share(hard + soft, worded),
               "hard_skills": _share(hard, lambda r: CREDIT[r["status"]]),
               "domain": _share(soft, lambda r: CREDIT[r["status"]])}
@@ -388,6 +597,8 @@ def block(items: Any) -> str:
     rows = [r for r in items or [] if isinstance(r, dict) and r.get("status") in says and r.get("name")
             and r.get("kind") in HARD_KINDS + SOFT_KINDS]
     return "\n".join(f"- {'must' if r.get('must') else 'nice to have'}: {str(r['name'])[:120]} - {says[r['status']]}"
+                     + (f", but in other words: say \"{word[:60]}\" in the line that shows it" if r.get("reword") and r.get("terms") and (
+                         word := _job_word(str(r["name"]), [str(t) for t in r["terms"]], str(r["kind"]))) else "")
                      for r in rows[:30])
 
 
@@ -409,6 +620,35 @@ def proven_tools(items: Any, source_text: str, written: str) -> list[str]:
             and isinstance(r.get("terms"), list) and r["terms"] and len(str(r["terms"][0]).split()) <= 3
             and _any([str(r["terms"][0])], source_text)
             and not ((pattern := _literal(str(r["terms"][0]))) and pattern.search(written))]
+
+
+def skill_names(items: Any, skills_text: str, resume_text: str) -> list[str]:
+    """What the jobs and projects show, this job asks for, and the Skills section does not name."""
+    out = []
+    for r in items or []:
+        if not isinstance(r, dict) or r.get("kind") not in HARD_KINDS or r.get("status") not in ("shown", "partial") \
+                or not isinstance(r.get("terms"), list) or not r["terms"]:
+            continue
+        terms = [str(t) for t in r["terms"]]
+        written = [t for t in terms if (pattern := _literal(t)) and pattern.search(resume_text or "") and extract_skills(t, limit=2)]
+        name = written[0] if r["kind"] == "tool" and written else _job_word(str(r.get("name") or ""), terms, r["kind"])
+        if not name or len(name.split()) > 3 or _slogan(name, "skill"):
+            continue
+        if r["status"] == "partial" and not r.get("reword") and r["kind"] != "tool":
+            continue
+        if not ((pattern := _literal(name)) and pattern.search(skills_text or "")):
+            out.append(name[:1].upper() + name[1:] if name.islower() else name)
+    return list(dict.fromkeys(out))[:8]
+
+
+def told_names(items: Any, stated: str, skills_text: str) -> list[str]:
+    """Names the candidate's answers give for what the resume did not show ("Cursor" for "AI coding tools")."""
+    out = []
+    for r in items or []:
+        if isinstance(r, dict) and r.get("kind") in HARD_KINDS and r.get("status") in ("absent", "listed") and isinstance(r.get("terms"), list):
+            out += [t for t in (str(t) for t in r["terms"]) if len(t.split()) <= 3 and (pattern := _literal(t))
+                    and pattern.search(stated or "") and not pattern.search(skills_text or "")][:2]
+    return list(dict.fromkeys(out))[:8]
 
 
 def asked_for(text: str, items: Any) -> bool:

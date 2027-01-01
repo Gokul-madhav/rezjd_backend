@@ -594,9 +594,9 @@ def _validate_setting(key: str, value: dict[str, Any]) -> dict[str, Any]:
         return {str(k)[:40]: bool(v) for k, v in value.items() if str(k) in engine.DEFAULT_SETTINGS["features"]}
     if key == "generation":
         suggestions = int(value.get("max_suggestions", 14))
-        questions = int(value.get("max_questions", 8))
+        questions = int(value.get("max_questions", 15))
         if not 4 <= suggestions <= 30 or not 3 <= questions <= 11:
-            raise ValueError("max_suggestions must be 4-30 and max_questions 3-11.")
+            raise ValueError("max_suggestions must be 4-30 and max_questions 3-15.")
         return {"max_suggestions": suggestions, "max_questions": questions}
     raise ValueError("Unknown setting.")
 

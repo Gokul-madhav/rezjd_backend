@@ -261,6 +261,35 @@ def _final_text(item: Any) -> str:
     return re.sub(r"\s+", " ", (item.edited_text or item.suggestion or "")).strip()
 
 
+NEW_PROJECT = "new_project"
+
+
+def project_parts(text: str) -> tuple[str, list[str]]:
+    """("Stock App | React, GraphQL", [its points]) of a project the resume does not have yet."""
+    rows = [re.sub(r"\s+", " ", _strip_bullet(row.strip())[1]).strip() for row in (text or "").splitlines()]
+    rows = [row for row in rows if row]
+    return (rows[0].rstrip(" .:"), rows[1:]) if rows else ("", [])
+
+
+def _insert_project(text: str, item: Any) -> Optional[str]:
+    heading, points = project_parts(item.edited_text or item.suggestion or "")
+    if not heading or not points:
+        return None
+    lines, block = text.splitlines(), [heading, *(f"\u2022 {point}" for point in points)]
+    marks = _sections(lines)
+    span = next(((s, e) for key, s, e in marks if key == "projects"), None)
+    if span is None:  # a first project goes below the jobs
+        after = [e for key, _, e in marks if key in ("experience", "skills", "summary")]
+        if not after:
+            return None
+        at, block = max(after), ["PROJECTS", *block]
+    else:
+        at = span[1]
+    while at > 0 and not lines[at - 1].strip():
+        at -= 1
+    return "\n".join(lines[:at] + block + lines[at:])
+
+
 def _final_lines(item: Any) -> str:
     """The approved text; a rewrite may split one overloaded bullet into two lines."""
     parts = [re.sub(r"\s+", " ", _strip_bullet(part.strip())[1]).strip()
@@ -432,6 +461,13 @@ def apply_changes(resume_text: str, accepted: Iterable[Any]) -> tuple[str, list[
             additions.append(item)
 
     for item in additions:
+        if getattr(item, "category", None) == NEW_PROJECT:
+            grown = _insert_project(text, item)
+            if grown is None:
+                leftovers.append(item)
+            else:
+                text = grown
+            continue
         new, lines = _final_text(item), text.splitlines()
         key = section_key(item.section)
         entry = resolve_entry(item.target, resume_entries(text))
@@ -545,6 +581,13 @@ def placement_problems(latex: str, resume_text: str, accepted: Iterable[Any]) ->
     problems = []
     for item in accepted:
         if item.type != "addition" or section_key(item.section) == "skills":
+            continue
+        if getattr(item, "category", None) == NEW_PROJECT:  # its heading and points are lines of their own
+            heading, points = project_parts(item.edited_text or item.suggestion or "")
+            for part in (heading.partition("|")[0], *points):
+                wanted = {_stem(w) for w in _content_words(part)}
+                if wanted and max((_overlap(wanted, found) for found in stems), default=0) < 0.6:
+                    problems.append(f'Approved point is missing: "{part.strip()[:160]}"')
             continue
         text = _final_text(item)
         wanted = {_stem(w) for w in _content_words(text)}
